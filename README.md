@@ -1,5 +1,11 @@
 # DDO Healer's Helper
 
+
+
+https://github.com/user-attachments/assets/dea4bffe-45d1-4222-868a-2496b657d412
+
+
+
 [**Download Latest Release**](https://github.com/Hagaygur/DDO-Healers-Helper/releases/latest) • Repository: [**`Hagaygur/DDO-Healers-Helper`**](https://github.com/Hagaygur/DDO-Healers-Helper)
 
 A Dungeon Helper (DH) plugin for Dungeons & Dragons Online (DDO) supporting **Dungeon Helper 5 Beta (`5.0.x` / `VoK.Sdk 5.3.0`, `.NET 10 x64` in-process ImGui)** and **Dungeon Helper 4 (`4.2.x`, `.NET 8 Windows`)**. It monitors party, 12-player raid, solo, or focused single-player hit points, distinguishes healable **Incapacitated** allies across DDO's scaling unconscious range from **Dead Soulstones** (live `LifeState` + `Death_SoulStoneID` in range; sticky confirmed-dead latching -> cached `HitPoints_IncapacitatedBonus` -> `FallbackDeathHp` out of range), skips **heal-blocked** (`NO HEAL` / Undead / Construct), **resurrection-warded** (`WARDED`), and **out-of-range** (`30 m` `MaxCastRangeMeters` / `OUT OF RANGE`) allies, tracks **Temporary HP shields (`HitPoints_Temp`)** and healer clutch saves/prestige ranks, and supports both DH 4 auto-targeting with 5-rule target restoration and DH 5 Beta **targetless Quick-Heal / Quick-Raise (`InvokeHotbar` or Cast-by-Spell `InvokeAction`)** without dropping your Boss/Tank target.
