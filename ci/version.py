@@ -45,7 +45,7 @@ def git(*args):
 
 
 CODE_PATHSPEC = ':(glob)src/**/*.cs'
-CODE_PATHSPECS = (CODE_PATHSPEC, ':(glob)src-dh5/**/*.cs')
+CODE_PATHSPECS = (CODE_PATHSPEC, ':(glob)src-dh5/**/*.cs', 'ci/package.py')
 
 
 def code_changed(base):

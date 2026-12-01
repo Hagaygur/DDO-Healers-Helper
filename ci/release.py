@@ -38,6 +38,7 @@ assets = [
     f'dist/HealersHelper-{ver}-dh5-plugin.zip',
     f'dist/HealersHelper-{ver}-source.zip',
     'dist/plugin.metadata',
+    'dist/plugin.metadata.sig',
     'dist/contracts.json',
     'dist/version.json',
     'dist/SHA256SUMS.txt',

@@ -15,9 +15,12 @@ from package import (
     SOURCE_DIRECTORIES,
     SOURCE_ROOT_FILES,
     UPDATE_SOURCE_URL,
+    compute_feed_sequence,
     is_forbidden_source_path,
+    sign_update_metadata,
     write_update_metadata,
 )
+from sign_dh5 import find_openssl
 from version import bump, classify, code_changed, commit_level
 
 
@@ -204,6 +207,11 @@ class CodeReleaseTests(unittest.TestCase):
         self.commit('feat: dh5 plugin')
         self.assertTrue(code_changed('v1.0.0'))
 
+    def test_package_py_change_triggers_release(self):
+        self.write('ci/package.py', '# updated packager\n')
+        self.commit('fix: sign update feed')
+        self.assertTrue(code_changed('v1.0.0'))
+
     def test_deleted_source_releases(self):
         self.git('rm', 'src/HealersHelperPlugin.cs')
         self.commit('remove code')
@@ -315,6 +323,19 @@ class CodeReleaseTests(unittest.TestCase):
         self.assertIn('### Gamification options explainer', readme)
         self.assertIn('## Release history', readme)
 
+    def test_compute_feed_sequence_is_deterministic_and_monotonic(self):
+        self.assertEqual(compute_feed_sequence('1.0.0'), 1_000_000)
+        self.assertEqual(compute_feed_sequence('1.6.1'), 1_006_001)
+        self.assertEqual(compute_feed_sequence('1.6.2'), 1_006_002)
+        self.assertEqual(compute_feed_sequence('v1.6.2'), 1_006_002)
+        self.assertEqual(compute_feed_sequence('2.0.0'), 2_000_000)
+        versions = ['1.0.0', '1.0.1', '1.5.1', '1.6.0', '1.6.1', '1.6.2', '1.7.0', '2.0.0']
+        seqs = [compute_feed_sequence(v) for v in versions]
+        self.assertEqual(seqs, sorted(set(seqs)))
+        for bad in ('1.6', 'invalid', '-1.0.0', '1.-2.0'):
+            with self.assertRaises(ValueError):
+                compute_feed_sequence(bad)
+
     def test_write_update_metadata_emits_valid_dh5_feed(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -332,7 +353,7 @@ class CodeReleaseTests(unittest.TestCase):
             self.assertEqual(data['ProductInfoUrl'], PRODUCT_INFO_URL)
             self.assertEqual(data['UpdateSource'], UPDATE_SOURCE_URL)
             self.assertEqual(data['CurrentVersion'], '1.6.1.0')
-            self.assertEqual(data['Sequence'], 0)
+            self.assertEqual(data['Sequence'], 1_006_001)
             self.assertIsNone(data['MinimumVersion'])
             self.assertEqual(len(data['AllowedVersions']), 1)
             entry = data['AllowedVersions'][0]
@@ -344,6 +365,78 @@ class CodeReleaseTests(unittest.TestCase):
             self.assertEqual(entry['Checksum'], expected_sha512)
             self.assertEqual(len(entry['Checksum']), 128)
             self.assertRegex(entry['Checksum'], r'^[0-9A-F]{128}$')
+
+    def test_sign_update_metadata_generates_and_verifies_rsa_sha256_signature(self):
+        openssl_exe = find_openssl()
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            key_path = root / 'ephemeral.key'
+            pub_path = root / 'ephemeral.pub.pem'
+            env = dict(os.environ, MSYS_NO_PATHCONV='1')
+            subprocess.run(
+                [openssl_exe, 'genpkey', '-algorithm', 'RSA', '-pkeyopt', 'rsa_keygen_bits:2048', '-out', str(key_path)],
+                check=True,
+                capture_output=True,
+                env=env,
+                shell=False,
+                timeout=60,
+            )
+            subprocess.run(
+                [openssl_exe, 'pkey', '-in', str(key_path), '-pubout', '-out', str(pub_path)],
+                check=True,
+                capture_output=True,
+                env=env,
+                shell=False,
+                timeout=60,
+            )
+
+            fake_zip = root / 'HealersHelper-1.6.2-dh5-plugin.zip'
+            fake_zip.write_bytes(b'dh5-plugin-zip-signed-payload')
+            meta_path = write_update_metadata(fake_zip, '1.6.2', output_path=root / 'dist' / 'plugin.metadata')
+
+            sig_path = sign_update_metadata(meta_path, key_file=key_path, require_signed=True)
+            self.assertEqual(sig_path, meta_path.with_name('plugin.metadata.sig'))
+            self.assertTrue(sig_path.is_file())
+            self.assertEqual(len(sig_path.read_bytes()), 256)
+
+            verify_ok = subprocess.run(
+                [openssl_exe, 'dgst', '-sha256', '-verify', str(pub_path), '-signature', str(sig_path), str(meta_path)],
+                capture_output=True,
+                text=True,
+                env=env,
+                shell=False,
+                timeout=60,
+            )
+            self.assertEqual(verify_ok.returncode, 0, verify_ok.stderr or verify_ok.stdout)
+
+            tampered = root / 'dist' / 'plugin.metadata.tampered'
+            tampered.write_bytes(meta_path.read_bytes() + b' ')
+            verify_bad = subprocess.run(
+                [openssl_exe, 'dgst', '-sha256', '-verify', str(pub_path), '-signature', str(sig_path), str(tampered)],
+                capture_output=True,
+                text=True,
+                env=env,
+                shell=False,
+                timeout=60,
+            )
+            self.assertNotEqual(verify_bad.returncode, 0)
+
+    def test_sign_update_metadata_missing_key_behavior(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            meta_path = root / 'plugin.metadata'
+            meta_path.write_text('{}\n', encoding='utf-8')
+            stale_sig = root / 'plugin.metadata.sig'
+            stale_sig.write_bytes(b'stale')
+            clean_env = {
+                k: v for k, v in os.environ.items()
+                if k not in {'DH_AUTHOR_KEY_FILE', 'DH_AUTHOR_KEY_B64', 'DH5_AUTHOR_KEY_B64'}
+            }
+            with patch.dict(os.environ, clean_env, clear=True):
+                self.assertIsNone(sign_update_metadata(meta_path, key_file=None, require_signed=False))
+                self.assertFalse(stale_sig.exists())
+                with self.assertRaises(RuntimeError):
+                    sign_update_metadata(meta_path, key_file=None, require_signed=True)
 
 
 if __name__ == '__main__':

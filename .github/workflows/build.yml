@@ -176,7 +176,7 @@ jobs:
           SHOULD_PUBLISH: ${{ steps.version.outputs.publish }}
           DH_AUTHOR_KEY_B64: ${{ secrets.DH_AUTHOR_KEY_B64 }}
         run: |
-          if (-not [string]::IsNullOrWhiteSpace($env:DH_AUTHOR_KEY_B64) -or $env:SHOULD_PUBLISH -eq 'true') {
+          if (-not [string]::IsNullOrWhiteSpace($env:DH_AUTHOR_KEY_B64) -or $env:SHOULD_PUBLISH -eq 'true' -or '${{ github.event_name }}' -ne 'pull_request') {
             python ci/package.py --require-signed
           } else {
             python ci/package.py
@@ -191,6 +191,7 @@ jobs:
             dist/*-dh5-plugin.zip
             dist/*-source.zip
             dist/plugin.metadata
+            dist/plugin.metadata.sig
             dist/contracts.json
             dist/version.json
             dist/SHA256SUMS.txt
