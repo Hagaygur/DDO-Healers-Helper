@@ -147,6 +147,9 @@ internal sealed class HealerState
             {
                 _lowHpActive.Remove(member.Id);
                 _lowHpFirstAt.Remove(member.Id);
+                if (!member.IsActionableTarget)
+                    continue;
+
                 if (!_deadTracks.TryGetValue(member.Id, out var dead))
                 {
                     dead = new DeadTrack(now, settings.DeadAlertSeconds <= 0, member.IsTrulyDead);
@@ -180,7 +183,7 @@ internal sealed class HealerState
             // Player is alive with HP > 0 (or no max HP available yet): clear dead suppression.
             _deadTracks.Remove(member.Id);
 
-            if (member.MaxHitPoints <= 0)
+            if (!member.IsActionableTarget || member.MaxHitPoints <= 0)
             {
                 _lowHpActive.Remove(member.Id);
                 _lowHpFirstAt.Remove(member.Id);
@@ -362,8 +365,9 @@ internal sealed class HealerState
     }
 
     // Deterministic triage ordering for DH 5 Raid HUD and manual TargetCritical selection:
-    // 0: Unmuted Incapacitated -> 1: Unmuted Living Low HP -> 2: Unmuted Living Healthy
-    // -> 3: Unmuted Dead Soulstone -> 4: Muted / Disconnected.
+    // 0: Actionable Incapacitated -> 1: Actionable Living Low HP -> 2: Actionable Living Healthy
+    // -> 3: Actionable Dead Soulstone -> 4: Blocked / Warded / Out-of-Range
+    // -> 5: Muted / Disconnected.
     internal static WatchedMemberSnapshot[] SortForTriage(
         WatchedMemberSnapshot[] members,
         Settings settings,
@@ -378,7 +382,8 @@ internal sealed class HealerState
         int Rank(WatchedMemberSnapshot m)
         {
             bool muted = isMuted is not null && isMuted(m);
-            if (!m.Connected || muted) return 4;
+            if (!m.Connected || muted) return 5;
+            if (!m.IsActionableTarget) return 4;
             if (m.IsTrulyDead) return 3;
             if (m.IsIncapacitated) return 0;
             if (m.MaxHitPoints > 0 && m.EffectivePercent(useTempHp) <= threshold) return 1;

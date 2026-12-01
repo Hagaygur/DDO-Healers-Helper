@@ -26,6 +26,9 @@ internal sealed class HealerEngine : IHealerEngineView, IDisposable
     private const int VkLWin = 0x5B;
     private const int VkRWin = 0x5C;
 
+    private const double ErrorLogCooldownSeconds = 30.0;
+    private const int MaxErrorCooldownEntries = 64;
+
     private readonly record struct HotkeyEvent(int VirtualKey, bool Ctrl, bool Shift, bool Alt, bool IsDown, double ReceivedAt);
 
     private readonly IDdoGameDataProvider _data;
@@ -35,7 +38,9 @@ internal sealed class HealerEngine : IHealerEngineView, IDisposable
     private readonly HotkeyMatcher _hotkeys = new();
     private readonly TargetSelector _selector;
     private readonly ConcurrentQueue<HotkeyEvent> _hotkeyQueue = new();
+    private readonly ConcurrentDictionary<string, long> _errorLogTimestamps = new(StringComparer.Ordinal);
     private readonly object _gate = new();
+    private readonly object _logLock = new();
     private readonly System.Threading.Timer _timer;
 
     private StreakTracker? _streakTracker = new();
@@ -94,10 +99,10 @@ internal sealed class HealerEngine : IHealerEngineView, IDisposable
     public HealerEngine(IDdoGameDataProvider data, string folder)
     {
         _data = data;
+        _store = new SettingsStore(folder, Log);
         IntPtr initialWindow = SafeGetGameWindowHandle(data);
         Volatile.Write(ref _gameWindow, initialWindow);
         _gamePid = ResolveGamePid(data, initialWindow);
-        _store = new SettingsStore(folder);
         _selector = new TargetSelector(data);
 
         try
@@ -879,7 +884,7 @@ internal sealed class HealerEngine : IHealerEngineView, IDisposable
 
         bool inTown = false;
         try { inTown = _data.InTown() == true; }
-        catch { }
+        catch (Exception ex) { LogErrorRateLimited("in-town", ex); }
         _inTown = inTown;
 
         ulong selfId = charId.Value;
@@ -938,7 +943,7 @@ internal sealed class HealerEngine : IHealerEngineView, IDisposable
 
         IEnumerable<IPartyMember>? party = null;
         try { party = _data.GetPartyMembers(); }
-        catch { }
+        catch (Exception ex) { LogErrorRateLimited("get-party-members", ex); }
 
         if (party is not null)
         {
@@ -950,7 +955,7 @@ internal sealed class HealerEngine : IHealerEngineView, IDisposable
 
                 IEntity? ent = null;
                 try { ent = _data.GetEntity(m.Id); }
-                catch { }
+                catch (Exception ex) { LogErrorRateLimited("get-entity", ex); }
 
                 bool hasLiveEntity = ent is not null && !ent.IsDeleted;
                 int hp = (hasLiveEntity ? ent!.HitPoints_Current : null) ?? m.HitPoints;
@@ -1051,14 +1056,14 @@ internal sealed class HealerEngine : IHealerEngineView, IDisposable
         if (_settings.FocusedPlayerId > 0 && EntityExtensions.IsPlayer(_settings.FocusedPlayerId))
         {
             try { ent = _data.GetEntity(_settings.FocusedPlayerId); }
-            catch { }
+            catch (Exception ex) { LogErrorRateLimited("get-focus-entity", ex); }
         }
 
         if ((ent is null || ent.IsDeleted || !ent.IsPlayer()) && !string.IsNullOrWhiteSpace(_settings.FocusedPlayerName))
         {
             IEnumerable<IEntity>? entities = null;
             try { entities = _data.GetEntities(); }
-            catch { }
+            catch (Exception ex) { LogErrorRateLimited("get-entities", ex); }
 
             if (entities is not null)
             {
@@ -1163,7 +1168,7 @@ internal sealed class HealerEngine : IHealerEngineView, IDisposable
         }
     }
 
-    private static (int? LifeStateRaw, bool HasSoulstoneProp, int? IncapBonus) ReadEntityLifeHints(IEntity ent)
+    private (int? LifeStateRaw, bool HasSoulstoneProp, int? IncapBonus) ReadEntityLifeHints(IEntity ent)
     {
         int? lifeStateRaw = null;
         try
@@ -1171,7 +1176,7 @@ internal sealed class HealerEngine : IHealerEngineView, IDisposable
             if (ent.LifeState is { } ls)
                 lifeStateRaw = (int)ls;
         }
-        catch { }
+        catch (Exception ex) { LogErrorRateLimited("entity-lifestate", ex); }
 
         if (!lifeStateRaw.HasValue)
         {
@@ -1183,7 +1188,7 @@ internal sealed class HealerEngine : IHealerEngineView, IDisposable
         return (lifeStateRaw, hasSoulstone, incapBonus);
     }
 
-    private static IProperty? TryGetEntityProperty(IEntity ent, uint propertyId)
+    private IProperty? TryGetEntityProperty(IEntity ent, uint propertyId)
     {
         try
         {
@@ -1191,13 +1196,14 @@ internal sealed class HealerEngine : IHealerEngineView, IDisposable
                 ?? ent.InstanceProperties?.GetProperty(propertyId)
                 ?? ent.DetailedProperties?.GetProperty(propertyId);
         }
-        catch
+        catch (Exception ex)
         {
+            LogErrorRateLimited("get-entity-prop", ex);
             return null;
         }
     }
 
-    private static int? TryReadLifeStateProperty(IEntity ent)
+    private int? TryReadLifeStateProperty(IEntity ent)
     {
         IProperty? prop = TryGetEntityProperty(ent, LifeStatusEvaluator.DeathLifeStatePropertyId);
         if (prop is null) return null;
@@ -1215,13 +1221,14 @@ internal sealed class HealerEngine : IHealerEngineView, IDisposable
                 _ => null
             };
         }
-        catch
+        catch (Exception ex)
         {
+            LogErrorRateLimited("read-lifestate-prop", ex);
             return null;
         }
     }
 
-    private static bool IsActiveSoulstoneProperty(IProperty? prop)
+    private bool IsActiveSoulstoneProperty(IProperty? prop)
     {
         if (prop is null) return false;
         try
@@ -1244,13 +1251,14 @@ internal sealed class HealerEngine : IHealerEngineView, IDisposable
                 _ => false
             };
         }
-        catch
+        catch (Exception ex)
         {
+            LogErrorRateLimited("read-soulstone-prop", ex);
             return false;
         }
     }
 
-    private static int? TryReadNonNegativeIntProperty(IProperty? prop)
+    private int? TryReadNonNegativeIntProperty(IProperty? prop)
     {
         if (prop is null) return null;
         try
@@ -1276,8 +1284,9 @@ internal sealed class HealerEngine : IHealerEngineView, IDisposable
                 _ => null
             };
         }
-        catch
+        catch (Exception ex)
         {
+            LogErrorRateLimited("read-incap-bonus", ex);
             return null;
         }
     }
@@ -1304,7 +1313,7 @@ internal sealed class HealerEngine : IHealerEngineView, IDisposable
                 {
                     _lastSoundGen = view.AlertGeneration;
                     try { SystemSounds.Exclamation.Play(); }
-                    catch { }
+                    catch (Exception ex) { LogErrorRateLimited("alert-sound", ex); }
                 }
 
                 if (_selector is not null
@@ -1397,8 +1406,9 @@ internal sealed class HealerEngine : IHealerEngineView, IDisposable
         {
             return ResolveTargetName(targetId);
         }
-        catch
+        catch (Exception ex)
         {
+            LogErrorRateLimited("resolve-target-name", ex);
             return "";
         }
     }
@@ -1456,26 +1466,34 @@ internal sealed class HealerEngine : IHealerEngineView, IDisposable
             return proc.ProcessName.Replace(" ", "", StringComparison.Ordinal)
                 .Equals("LosslessScaling", StringComparison.OrdinalIgnoreCase);
         }
-        catch
+        catch (Exception ex)
         {
+            LogErrorRateLimited("foreground-process", ex);
             return false;
         }
     }
 
-    private static IntPtr SafeGetGameWindowHandle(IDdoGameDataProvider data)
+    private IntPtr SafeGetGameWindowHandle(IDdoGameDataProvider data)
     {
         try { return data.GetGameWindowHandle(); }
-        catch { return IntPtr.Zero; }
+        catch (Exception ex)
+        {
+            LogErrorRateLimited("game-window-handle", ex);
+            return IntPtr.Zero;
+        }
     }
 
-    private static int ResolveGamePid(IDdoGameDataProvider data, IntPtr gameWindow)
+    private int ResolveGamePid(IDdoGameDataProvider data, IntPtr gameWindow)
     {
         try
         {
             if (data.GameProcess is { HasExited: false } proc)
                 return proc.Id;
         }
-        catch { }
+        catch (Exception ex)
+        {
+            LogErrorRateLimited("game-process-pid", ex);
+        }
 
         if (gameWindow != IntPtr.Zero)
         {
@@ -1487,16 +1505,47 @@ internal sealed class HealerEngine : IHealerEngineView, IDisposable
 
     private static bool IsKeyDown(int virtualKey) => (GetAsyncKeyState(virtualKey) & 0x8000) != 0;
 
+    private void LogErrorRateLimited(string category, Exception ex)
+    {
+        if (string.IsNullOrWhiteSpace(category) || ex is null)
+            return;
+
+        double now = Now;
+        long nowBits = BitConverter.DoubleToInt64Bits(now);
+
+        if (_errorLogTimestamps.TryGetValue(category, out long lastBits))
+        {
+            double last = BitConverter.Int64BitsToDouble(lastBits);
+            if ((now - last) < ErrorLogCooldownSeconds)
+                return;
+            _errorLogTimestamps[category] = nowBits;
+        }
+        else
+        {
+            if (_errorLogTimestamps.Count >= MaxErrorCooldownEntries)
+                _errorLogTimestamps.Clear();
+            _errorLogTimestamps[category] = nowBits;
+        }
+
+        Log($"[WARN:{category}] {ex.GetType().Name}: {ex.Message}");
+    }
+
     private void Log(string message)
     {
-        try
+        lock (_logLock)
         {
-            string path = Path.Combine(Folder, "healers-helper.log");
-            if (File.Exists(path) && new FileInfo(path).Length > 256 * 1024)
-                File.Move(path, path + ".previous", true);
-            File.AppendAllText(path, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {message}{Environment.NewLine}");
+            try
+            {
+                string path = Path.Combine(Folder, "healers-helper.log");
+                if (File.Exists(path) && new FileInfo(path).Length > 256 * 1024)
+                    File.Move(path, path + ".previous", true);
+                File.AppendAllText(path, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {message}{Environment.NewLine}");
+            }
+            catch
+            {
+                // Avoid recursive logging failures.
+            }
         }
-        catch { }
     }
 
     public void Dispose()

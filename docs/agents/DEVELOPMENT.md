@@ -16,3 +16,4 @@ Human counterpart: [IDE setup](../human/DEVELOPMENT.md).
 - Release retains ONLY `HealersHelper-<Version>-dh4-plugin.zip` in `src/bin/Release/net8.0-windows/`.
 - Debug retains `VoK.HealersHelper.dll`, `.deps.json`, `.metadata`, `.pdb`, and `HealersHelper-<Version>-dh4-plugin.zip` in `src/bin/Debug/net8.0-windows/`.
 - DH 5 outputs to `src-dh5/bin/x64/{Debug,Release}/net10.0/` (`VoK.HealersHelper.dll`, `.deps.json`, `.pdb`) and is signed/packaged into `dist/HealersHelper-<Version>-dh5-plugin.zip` by `ci/sign_dh5.py`.
+- When running `build.ps1 -Version <ver>` locally, restore stamped working-tree files (`src/AssemblyInfo.cs`, `src/HealersHelper.csproj`, `src-dh5/HealersHelper.Dh5.csproj`, `src/VoK.HealersHelper.metadata`) back to `1.0.0` before committing.

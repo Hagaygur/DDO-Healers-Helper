@@ -1,8 +1,10 @@
 using System;
 using System.Globalization;
 using System.IO;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Threading;
 
 namespace VoK.HealersHelper;
 
@@ -14,6 +16,9 @@ internal sealed class Settings
     public const string DefaultCriticalBorderHex = "#FFD644";
     public const string DefaultBannerTextHex = "#FFFFFF";
     public const string DefaultFlashAltBgHex = "#0A0A0E";
+    public const double DefaultMaxCastRangeMeters = 30.0;
+    public const double MaxCastRangeLimitMeters = 150.0;
+    public const int MaxQuickCastPriorityEntries = 16;
 
     public static readonly HotkeyBinding DefaultTogglePluginHotkey = new(0x4B, true, true, false);
     public static readonly HotkeyBinding DefaultFocusTargetHotkey = new(0x48, true, true, false);
@@ -63,6 +68,11 @@ internal sealed class Settings
     public int QuickHealSlot { get; set; } = 1;
     public int QuickRaiseHotbar { get; set; } = 0;
     public int QuickRaiseSlot { get; set; } = 1;
+    public double MaxCastRangeMeters { get; set; } = DefaultMaxCastRangeMeters;
+    public int QuickHealSpellDid { get; set; } = 0;
+    public int QuickRaiseSpellDid { get; set; } = 0;
+    public QuickCastEntry[] QuickHealPriority { get; set; } = Array.Empty<QuickCastEntry>();
+    public QuickCastEntry[] QuickRaisePriority { get; set; } = Array.Empty<QuickCastEntry>();
 
     // Clutch save tuning
     public double SaveWindowSeconds { get; set; } = 5.0;
@@ -142,6 +152,11 @@ internal sealed class Settings
             QuickHealSlot = QuickHealSlot,
             QuickRaiseHotbar = QuickRaiseHotbar,
             QuickRaiseSlot = QuickRaiseSlot,
+            MaxCastRangeMeters = MaxCastRangeMeters,
+            QuickHealSpellDid = QuickHealSpellDid,
+            QuickRaiseSpellDid = QuickRaiseSpellDid,
+            QuickHealPriority = CloneQuickCastEntries(QuickHealPriority),
+            QuickRaisePriority = CloneQuickCastEntries(QuickRaisePriority),
             SaveWindowSeconds = SaveWindowSeconds,
             SelfCastWindowSeconds = SelfCastWindowSeconds,
             MinHealDelta = MinHealDelta,
@@ -236,6 +251,13 @@ internal sealed class Settings
         QuickHealSlot = Math.Clamp(QuickHealSlot, 1, 10);
         QuickRaiseHotbar = Math.Clamp(QuickRaiseHotbar, 0, 20);
         QuickRaiseSlot = Math.Clamp(QuickRaiseSlot, 1, 10);
+        MaxCastRangeMeters = double.IsFinite(MaxCastRangeMeters)
+            ? Math.Clamp(MaxCastRangeMeters, 0.0, MaxCastRangeLimitMeters)
+            : DefaultMaxCastRangeMeters;
+        QuickHealSpellDid = Math.Max(0, QuickHealSpellDid);
+        QuickRaiseSpellDid = Math.Max(0, QuickRaiseSpellDid);
+        QuickHealPriority = NormalizeQuickCastEntries(QuickHealPriority);
+        QuickRaisePriority = NormalizeQuickCastEntries(QuickRaisePriority);
 
         SaveWindowSeconds = double.IsFinite(SaveWindowSeconds)
             ? Math.Clamp(SaveWindowSeconds, 1.0, 15.0)
@@ -352,6 +374,64 @@ internal sealed class Settings
         return false;
     }
 
+    public QuickCastEntry[] GetEffectiveQuickCastChain(bool isRaise)
+    {
+        QuickCastEntry[] configured = isRaise ? QuickRaisePriority : QuickHealPriority;
+        if (configured is { Length: > 0 })
+        {
+            var enabled = new System.Collections.Generic.List<QuickCastEntry>(configured.Length);
+            for (int i = 0; i < configured.Length; i++)
+            {
+                var entry = configured[i];
+                if (entry is null) continue;
+                var norm = entry.Normalize();
+                if (norm.Enabled && norm.IsConfigured)
+                    enabled.Add(norm);
+            }
+            return enabled.Count > 0 ? enabled.ToArray() : Array.Empty<QuickCastEntry>();
+        }
+
+        int bar = isRaise ? QuickRaiseHotbar : QuickHealHotbar;
+        int slot = isRaise ? QuickRaiseSlot : QuickHealSlot;
+        int did = isRaise ? QuickRaiseSpellDid : QuickHealSpellDid;
+
+        if (bar is >= 1 and <= 20 && slot is >= 1 and <= 10)
+            return [new QuickCastEntry(bar, slot, 0u, "", 0.0, true)];
+
+        if (bar == 0 && did > 0)
+            return [new QuickCastEntry(0, 0, (uint)did, "", 0.0, true)];
+
+        return Array.Empty<QuickCastEntry>();
+    }
+
+    private static QuickCastEntry[] CloneQuickCastEntries(QuickCastEntry[]? source)
+    {
+        if (source is null || source.Length == 0)
+            return Array.Empty<QuickCastEntry>();
+
+        var result = new QuickCastEntry[source.Length];
+        for (int i = 0; i < source.Length; i++)
+            result[i] = source[i] is null ? new QuickCastEntry(0, 0, 0u) : source[i] with { };
+        return result;
+    }
+
+    private static QuickCastEntry[] NormalizeQuickCastEntries(QuickCastEntry[]? source)
+    {
+        if (source is null || source.Length == 0)
+            return Array.Empty<QuickCastEntry>();
+
+        var list = new System.Collections.Generic.List<QuickCastEntry>(Math.Min(source.Length, MaxQuickCastPriorityEntries));
+        for (int i = 0; i < source.Length && list.Count < MaxQuickCastPriorityEntries; i++)
+        {
+            var item = source[i];
+            if (item is null) continue;
+            var norm = item.Normalize();
+            if (norm.IsConfigured)
+                list.Add(norm);
+        }
+        return list.Count > 0 ? list.ToArray() : Array.Empty<QuickCastEntry>();
+    }
+
     private static HotkeyBinding NormalizeHotkey(HotkeyBinding? binding) =>
         binding is null || binding.VirtualKey <= 0 || binding.VirtualKey > 0xFE || HotkeyMatcher.IsModifierKey(binding.VirtualKey)
             ? HotkeyBinding.Empty
@@ -360,8 +440,13 @@ internal sealed class Settings
 
 internal sealed class SettingsStore
 {
+    private const int MaxKeySegmentLength = 64;
+    private static long _tempSequence;
+    private readonly Action<string>? _onWarning;
+
     public string DirectoryPath { get; }
     public string ConfigPath => Path.Combine(DirectoryPath, "healers-helper.json");
+    public string CharactersDirectory => Path.Combine(DirectoryPath, "characters");
 
     private static readonly JsonSerializerOptions Json = new()
     {
@@ -371,9 +456,41 @@ internal sealed class SettingsStore
     };
 
     public SettingsStore(string directory)
+        : this(directory, null)
+    {
+    }
+
+    public SettingsStore(string directory, Action<string>? onWarning)
     {
         DirectoryPath = directory;
+        _onWarning = onWarning;
         Directory.CreateDirectory(directory);
+    }
+
+    public static string? BuildCharacterKey(string? serverName, string? characterName)
+    {
+        string trimmedName = (characterName ?? "").Trim();
+        if (string.IsNullOrEmpty(trimmedName) || IsPlaceholderCharacterName(trimmedName))
+            return null;
+
+        string charPart = SanitizeFilenameSegment(trimmedName);
+        if (string.IsNullOrEmpty(charPart))
+            return null;
+
+        string serverPart = SanitizeFilenameSegment(serverName);
+        if (string.IsNullOrEmpty(serverPart))
+            serverPart = "default";
+
+        return $"{serverPart}_{charPart}";
+    }
+
+    public string GetCharacterConfigPath(string characterKey)
+    {
+        string safeKey = SanitizeFilenameSegment(characterKey, MaxKeySegmentLength * 2 + 1);
+        if (string.IsNullOrEmpty(safeKey))
+            throw new ArgumentException("Character key must contain at least one safe filename character.", nameof(characterKey));
+
+        return Path.Combine(CharactersDirectory, safeKey + ".json");
     }
 
     public Settings Load()
@@ -384,17 +501,191 @@ internal sealed class SettingsStore
             Save(defaults);
             return defaults;
         }
-        var settings = JsonSerializer.Deserialize<Settings>(File.ReadAllText(ConfigPath), Json) ?? new Settings();
-        settings.Validate();
-        return settings;
+
+        return LoadExistingOrRecover(ConfigPath);
     }
+
+    internal Settings? TryLoadExisting() =>
+        File.Exists(ConfigPath) ? LoadExistingOrRecover(ConfigPath) : null;
 
     public void Save(Settings settings)
     {
+        ArgumentNullException.ThrowIfNull(settings);
+        SaveToPath(ConfigPath, settings);
+    }
+
+    public Settings LoadForCharacter(string characterKey)
+    {
+        string charPath = GetCharacterConfigPath(characterKey);
+        Settings shared = Load();
+        if (File.Exists(charPath))
+        {
+            Settings loaded = LoadExistingOrRecover(charPath);
+            loaded.Theme = shared.Theme;
+            loaded.Validate();
+            return loaded;
+        }
+
+        Settings seeded = shared.Copy();
+        seeded.Validate();
+        SaveToPath(charPath, seeded);
+        return seeded;
+    }
+
+    public void SaveForCharacter(string characterKey, Settings settings)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+        string charPath = GetCharacterConfigPath(characterKey);
+        SaveToPath(charPath, settings);
+
+        if (File.Exists(ConfigPath))
+        {
+            Settings shared = LoadExistingOrRecover(ConfigPath);
+            if (shared.Theme != settings.Theme)
+            {
+                shared.Theme = settings.Theme;
+                SaveToPath(ConfigPath, shared);
+            }
+        }
+        else
+        {
+            var shared = new Settings { Theme = settings.Theme };
+            SaveToPath(ConfigPath, shared);
+        }
+    }
+
+    private Settings LoadExistingOrRecover(string targetPath)
+    {
+        try
+        {
+            string raw = File.ReadAllText(targetPath);
+            var settings = JsonSerializer.Deserialize<Settings>(raw, Json);
+            if (settings is not null)
+            {
+                settings.Validate();
+                return settings;
+            }
+        }
+        catch (JsonException)
+        {
+            // Corrupt JSON: preserve backup below and return fresh defaults.
+        }
+
+        string backupPath = BackupCorruptFile(targetPath);
+        _onWarning?.Invoke(
+            $"Corrupt settings file '{Path.GetFileName(targetPath)}' backed up to '{Path.GetFileName(backupPath)}'; loaded defaults.");
+        var fresh = new Settings();
+        fresh.Validate();
+        return fresh;
+    }
+
+    private static void SaveToPath(string targetPath, Settings settings)
+    {
         settings.Validate();
-        string temporary = ConfigPath + ".tmp";
-        File.WriteAllText(temporary, JsonSerializer.Serialize(settings, Json));
-        File.Move(temporary, ConfigPath, overwrite: true);
+        string? parent = Path.GetDirectoryName(targetPath);
+        if (!string.IsNullOrEmpty(parent))
+            Directory.CreateDirectory(parent);
+
+        long seq = Interlocked.Increment(ref _tempSequence);
+        string temporary = string.Create(
+            CultureInfo.InvariantCulture,
+            $"{targetPath}.{Environment.ProcessId}.{seq}.tmp");
+        try
+        {
+            File.WriteAllText(temporary, JsonSerializer.Serialize(settings, Json));
+            File.Move(temporary, targetPath, overwrite: true);
+        }
+        catch
+        {
+            try
+            {
+                if (File.Exists(temporary))
+                    File.Delete(temporary);
+            }
+            catch
+            {
+                // Best-effort cleanup of temp file.
+            }
+            throw;
+        }
+    }
+
+    private static string BackupCorruptFile(string targetPath)
+    {
+        string backupPath = targetPath + ".corrupt";
+        if (File.Exists(backupPath))
+        {
+            backupPath = string.Create(
+                CultureInfo.InvariantCulture,
+                $"{targetPath}.{Environment.ProcessId}.corrupt");
+            while (File.Exists(backupPath))
+            {
+                long seq = Interlocked.Increment(ref _tempSequence);
+                backupPath = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"{targetPath}.{Environment.ProcessId}.{seq}.corrupt");
+            }
+        }
+
+        try
+        {
+            File.Move(targetPath, backupPath, overwrite: false);
+        }
+        catch (IOException) when (File.Exists(targetPath))
+        {
+            long seq = Interlocked.Increment(ref _tempSequence);
+            backupPath = string.Create(
+                CultureInfo.InvariantCulture,
+                $"{targetPath}.{Environment.ProcessId}.{seq}.corrupt");
+            File.Move(targetPath, backupPath, overwrite: false);
+        }
+
+        return backupPath;
+    }
+
+    private static bool IsPlaceholderCharacterName(string trimmedName) =>
+        string.Equals(trimmedName, "Self", StringComparison.OrdinalIgnoreCase)
+        || trimmedName.StartsWith("Player 0x", StringComparison.OrdinalIgnoreCase)
+        || trimmedName.StartsWith("Member ", StringComparison.OrdinalIgnoreCase);
+
+    private static string SanitizeFilenameSegment(string? raw, int maxLength = MaxKeySegmentLength)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            return "";
+
+        var sb = new StringBuilder(Math.Min(raw.Length, maxLength));
+        bool lastUnderscore = false;
+        foreach (char c in raw.Trim())
+        {
+            bool safe = (c >= 'A' && c <= 'Z')
+                || (c >= 'a' && c <= 'z')
+                || (c >= '0' && c <= '9')
+                || c == '-';
+
+            if (safe)
+            {
+                sb.Append(c);
+                lastUnderscore = false;
+            }
+            else if (!lastUnderscore && sb.Length > 0)
+            {
+                sb.Append('_');
+                lastUnderscore = true;
+            }
+
+            if (sb.Length >= maxLength)
+                break;
+        }
+
+        int end = sb.Length;
+        while (end > 0 && sb[end - 1] == '_')
+            end--;
+
+        int start = 0;
+        while (start < end && (sb[start] == '_' || sb[start] == '-'))
+            start++;
+
+        return start < end ? sb.ToString(start, end - start) : "";
     }
 }
 

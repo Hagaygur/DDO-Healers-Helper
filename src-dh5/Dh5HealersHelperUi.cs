@@ -31,6 +31,14 @@ internal sealed class Dh5HealersHelperUi : IDisposable
         UiThemePalette.CannithArcane.DisplayName,
         UiThemePalette.FeywildTwilight.DisplayName
     ];
+    private static readonly string[] AbilityCategoryLabels =
+    [
+        "All",
+        "Hotbar",
+        "Spells",
+        "Enhancements/Destinies",
+        "Feats"
+    ];
 
     private UiThemePalette _activePalette = UiThemePalette.EberronGold;
     private Vector4 SurfaceBase => ArgbToVec4(_activePalette.SurfaceBaseArgb, 0.96f);
@@ -72,10 +80,37 @@ internal sealed class Dh5HealersHelperUi : IDisposable
     private Vector2 _bannerDragStartPos;
     private Vector2 _bannerDragStartSize;
     private int _bannerDragStartFont;
+    private bool _bannerPreviewActive;
+    private double _bannerPreviewHudX;
+    private double _bannerPreviewHudY;
+    private int _bannerPreviewFontSize;
+    private int _bannerPreviewOpacity;
 
     private bool _statusDragging;
     private Vector2 _statusDragStartMouse;
     private Vector2 _statusDragStartPos;
+    private bool _statusPreviewActive;
+    private double _statusPreviewX;
+    private double _statusPreviewY;
+
+    // On-click Spellbook scan results for InvokeAction spell selection (never scanned on render loop).
+    private const string DefaultSpellScanStatus = "Click 'Scan Spellbook' in-game to populate known/prepared spells.";
+    private Dh5HealerEngine.KnownSpellEntry[] _scannedSpells = Array.Empty<Dh5HealerEngine.KnownSpellEntry>();
+    private string _spellScanStatus = DefaultSpellScanStatus;
+
+    // Searchable Build & Hotbar Ability Picker state (lock-free cached filter; scan runs off-thread).
+    private string _abilitySearchQuery = "";
+    private int _abilityCategoryFilter;
+    private bool _abilityNonHarmfulOnly = true;
+    private Dh5HealerEngine.BuildAbilityEntry[]? _lastScannedAbilitiesRef;
+    private string _lastFilterQuery = "";
+    private int _lastFilterCategory = -1;
+    private bool _lastFilterNonHarmful = true;
+    private Dh5HealerEngine.BuildAbilityEntry[] _cachedFilteredAbilities = Array.Empty<Dh5HealerEngine.BuildAbilityEntry>();
+    private int _quickAddHealBar = 1;
+    private int _quickAddHealSlot = 1;
+    private int _quickAddRaiseBar = 1;
+    private int _quickAddRaiseSlot = 2;
 
     // Raid HUD position tracking so ResetUi()/Settings/viewport changes apply cleanly without row clicks overwriting coords.
     private bool _hasAppliedRaidPos;
@@ -85,6 +120,7 @@ internal sealed class Dh5HealersHelperUi : IDisposable
     private Vector2 _appliedRaidVpSize;
     private Vector2 _appliedRaidWinPos;
 
+    private string? _lastCharacterKey;
     private bool _disposed;
 
     public Dh5HealersHelperUi(Dh5Plugin plugin, Dh5HealerEngine engine)
@@ -93,6 +129,7 @@ internal sealed class Dh5HealersHelperUi : IDisposable
         _engine = engine ?? throw new ArgumentNullException(nameof(engine));
         _draft = _engine.GetSettings();
         _draftRevision = _engine.SettingsRevision;
+        _lastCharacterKey = _engine.ActiveCharacterKey;
     }
 
     public void RenderFrame()
@@ -107,15 +144,29 @@ internal sealed class Dh5HealersHelperUi : IDisposable
         }
 
         double now = Dh5HealerEngine.Now;
-        var settings = _engine.GetSettings();
+        var settings = _engine.ReadSettingsSnapshot();
         var view = _engine.View();
         var members = _engine.GetMembers();
+
+        string? currentCharKey = _engine.ActiveCharacterKey;
+        if (!string.Equals(currentCharKey, _lastCharacterKey, StringComparison.Ordinal))
+        {
+            _lastCharacterKey = currentCharKey;
+            _draft = settings.Copy();
+            _draftRevision = _engine.SettingsRevision;
+            ClearDirtyFlags();
+            _recordingHotkeyIndex = -1;
+            _scannedSpells = Array.Empty<Dh5HealerEngine.KnownSpellEntry>();
+            _spellScanStatus = DefaultSpellScanStatus;
+            _lastScannedAbilitiesRef = null;
+        }
 
         bool windowVisible = _plugin.WindowVisible;
         if (windowVisible && !_wasWindowVisible && !_draftDirty)
         {
             _draft = settings.Copy();
             _draftRevision = _engine.SettingsRevision;
+            ClearDirtyFlags();
         }
         _wasWindowVisible = windowVisible;
 
@@ -160,6 +211,7 @@ internal sealed class Dh5HealersHelperUi : IDisposable
         {
             _draft = live.Copy();
             _draftRevision = rev;
+            ClearDirtyFlags();
             return;
         }
 
@@ -210,13 +262,35 @@ internal sealed class Dh5HealersHelperUi : IDisposable
 
         bool demo = now - _previewStart < PreviewDurationSeconds;
         bool editing = now < _bannerEditUntil;
+        if (!editing && _bannerPreviewActive)
+        {
+            _engine.SaveBannerLayout(_bannerPreviewHudX, _bannerPreviewHudY, _bannerPreviewFontSize, _bannerPreviewOpacity);
+            _bannerPreviewActive = false;
+            _bannerDragMode = BannerEditDragMode.None;
+        }
+
+        Settings renderSettings = settings;
+        if (_bannerPreviewActive)
+        {
+            renderSettings = settings.Copy();
+            renderSettings.HudX = _bannerPreviewHudX;
+            renderSettings.HudY = _bannerPreviewHudY;
+            renderSettings.FontSizePixels = _bannerPreviewFontSize;
+            renderSettings.BannerOpacity = _bannerPreviewOpacity;
+        }
+
         double elapsedAlert = demo ? Math.Max(0.0, now - _previewStart) : Math.Max(0.0, now - _alertStart);
         double editRemaining = editing ? Math.Max(0.0, _bannerEditUntil - now) : 0.0;
 
-        BannerFrame frame = BannerPresentation.Compute(view, settings, demo, editing, elapsedAlert, editRemaining);
+        BannerFrame frame = BannerPresentation.Compute(view, renderSettings, demo, editing, elapsedAlert, editRemaining);
         bool modeAllowsLive = settings.PluginEnabled && settings.HudEnabled && view.Mode != TrackingMode.Off;
         if (!frame.Visible || !(demo || editing || modeAllowsLive))
         {
+            if (_bannerPreviewActive)
+            {
+                _engine.SaveBannerLayout(_bannerPreviewHudX, _bannerPreviewHudY, _bannerPreviewFontSize, _bannerPreviewOpacity);
+                _bannerPreviewActive = false;
+            }
             _bannerDragMode = BannerEditDragMode.None;
             return;
         }
@@ -251,6 +325,9 @@ internal sealed class Dh5HealersHelperUi : IDisposable
         float width = Math.Max(minWidth, Math.Max(primarySize.X, secondarySize.X) + (padX * 2f));
         float height = primarySize.Y + (padY * 2f) + (hasSecondary ? secondarySize.Y + lineGap : 0f) + (hasHpBar ? barHeight + barGap : 0f);
 
+        double effectiveHudX = _bannerPreviewActive ? _bannerPreviewHudX : settings.HudX;
+        double effectiveHudY = _bannerPreviewActive ? _bannerPreviewHudY : settings.HudY;
+
         var computed = BannerPresentation.ComputePosition(
             (int)vpPos.X,
             (int)vpPos.Y,
@@ -258,8 +335,8 @@ internal sealed class Dh5HealersHelperUi : IDisposable
             (int)vpSize.Y,
             (int)Math.Ceiling(width),
             (int)Math.Ceiling(height),
-            settings.HudX,
-            settings.HudY);
+            effectiveHudX,
+            effectiveHudY);
 
         Vector2 topLeft = new(computed.X, computed.Y);
         Vector2 bottomRight = new(topLeft.X + width, topLeft.Y + height);
@@ -345,14 +422,22 @@ internal sealed class Dh5HealersHelperUi : IDisposable
                 if (hovered && io.MouseWheel != 0f)
                 {
                     int notches = io.MouseWheel > 0 ? 1 : -1;
-                    int nextFont = settings.FontSizePixels;
-                    int nextOpacity = settings.BannerOpacity;
+                    int nextFont = _bannerPreviewActive ? _bannerPreviewFontSize : settings.FontSizePixels;
+                    int nextOpacity = _bannerPreviewActive ? _bannerPreviewOpacity : settings.BannerOpacity;
                     if (io.KeyCtrl)
                         nextOpacity = Math.Clamp(nextOpacity + (notches * 10), BannerPresentation.MinBannerOpacity, BannerPresentation.MaxBannerOpacity);
                     else
                         nextFont = Math.Clamp(nextFont + (notches * 2), BannerPresentation.MinFontSizePixels, BannerPresentation.MaxFontSizePixels);
 
-                    _engine.SaveBannerLayout(settings.HudX, settings.HudY, nextFont, nextOpacity);
+                    if (_bannerPreviewActive)
+                    {
+                        _bannerPreviewFontSize = nextFont;
+                        _bannerPreviewOpacity = nextOpacity;
+                    }
+                    else
+                    {
+                        _engine.SaveBannerLayout(settings.HudX, settings.HudY, nextFont, nextOpacity);
+                    }
                     _bannerEditUntil = Math.Max(_bannerEditUntil, now + 5.0);
                 }
 
@@ -367,7 +452,12 @@ internal sealed class Dh5HealersHelperUi : IDisposable
                     _bannerDragStartMouse = mouse;
                     _bannerDragStartPos = topLeft;
                     _bannerDragStartSize = size;
-                    _bannerDragStartFont = settings.FontSizePixels;
+                    _bannerDragStartFont = _bannerPreviewActive ? _bannerPreviewFontSize : settings.FontSizePixels;
+                    _bannerPreviewActive = true;
+                    _bannerPreviewHudX = settings.HudX;
+                    _bannerPreviewHudY = settings.HudY;
+                    _bannerPreviewFontSize = settings.FontSizePixels;
+                    _bannerPreviewOpacity = settings.BannerOpacity;
                     _bannerEditUntil = Math.Max(_bannerEditUntil, now + 5.0);
                 }
 
@@ -376,16 +466,13 @@ internal sealed class Dh5HealersHelperUi : IDisposable
                     if (ImGui.IsMouseDragging(ImGuiMouseButton.Left, 0f))
                     {
                         Vector2 delta = mouse - _bannerDragStartMouse;
-                        double nextX = settings.HudX;
-                        double nextY = settings.HudY;
-                        int nextFont = settings.FontSizePixels;
 
                         if (_bannerDragMode == BannerEditDragMode.Move)
                         {
                             float availW = Math.Max(1f, vpSize.X - size.X);
                             float availH = Math.Max(1f, vpSize.Y - size.Y);
-                            nextX = Math.Clamp((_bannerDragStartPos.X + delta.X - vpPos.X) / availW, 0.0, 1.0);
-                            nextY = Math.Clamp((_bannerDragStartPos.Y + delta.Y - vpPos.Y) / availH, 0.0, 1.0);
+                            _bannerPreviewHudX = Math.Clamp((_bannerDragStartPos.X + delta.X - vpPos.X) / availW, 0.0, 1.0);
+                            _bannerPreviewHudY = Math.Clamp((_bannerDragStartPos.Y + delta.Y - vpPos.Y) / availH, 0.0, 1.0);
                         }
                         else
                         {
@@ -401,17 +488,21 @@ internal sealed class Dh5HealersHelperUi : IDisposable
                                 : bottom ? (_bannerDragStartSize.Y + delta.Y) / Math.Max(1f, _bannerDragStartSize.Y)
                                 : 1.0;
                             double ratio = (left || right) && (top || bottom) ? (rw + rh) * 0.5 : (left || right) ? rw : rh;
-                            nextFont = Math.Clamp(
+                            _bannerPreviewFontSize = Math.Clamp(
                                 (int)Math.Round(_bannerDragStartFont * Math.Max(0.1, ratio)),
                                 BannerPresentation.MinFontSizePixels,
                                 BannerPresentation.MaxFontSizePixels);
                         }
 
-                        _engine.SaveBannerLayout(nextX, nextY, nextFont, settings.BannerOpacity);
                         _bannerEditUntil = Math.Max(_bannerEditUntil, now + 5.0);
                     }
                     else if (!ImGui.IsMouseDown(ImGuiMouseButton.Left))
                     {
+                        if (_bannerPreviewActive)
+                        {
+                            _engine.SaveBannerLayout(_bannerPreviewHudX, _bannerPreviewHudY, _bannerPreviewFontSize, _bannerPreviewOpacity);
+                            _bannerPreviewActive = false;
+                        }
                         _bannerDragMode = BannerEditDragMode.None;
                     }
                 }
@@ -426,10 +517,22 @@ internal sealed class Dh5HealersHelperUi : IDisposable
     private void RenderStatusHud(AlertBannerView view, Settings settings, double now)
     {
         bool editing = now < _statusEditUntil;
+        if (!editing && _statusPreviewActive)
+        {
+            _engine.SaveStatusPosition(_statusPreviewX, _statusPreviewY);
+            _statusPreviewActive = false;
+            _statusDragging = false;
+        }
+
         double editRemaining = editing ? Math.Max(0.0, _statusEditUntil - now) : 0.0;
         StatusHudFrame frame = StatusHudPresentation.Compute(view, settings, editing, editRemaining);
         if (!frame.Visible)
         {
+            if (_statusPreviewActive)
+            {
+                _engine.SaveStatusPosition(_statusPreviewX, _statusPreviewY);
+                _statusPreviewActive = false;
+            }
             _statusDragging = false;
             return;
         }
@@ -452,6 +555,9 @@ internal sealed class Dh5HealersHelperUi : IDisposable
         float width = Math.Max(64f, Math.Max(textSize.X, hintSize.X) + (padX * 2f));
         float height = textSize.Y + (padY * 2f) + (hasHint ? hintSize.Y + hintGap : 0f);
 
+        double effectiveStatusX = _statusPreviewActive ? _statusPreviewX : settings.StatusHudX;
+        double effectiveStatusY = _statusPreviewActive ? _statusPreviewY : settings.StatusHudY;
+
         var computed = BannerPresentation.ComputePosition(
             (int)vpPos.X,
             (int)vpPos.Y,
@@ -459,8 +565,8 @@ internal sealed class Dh5HealersHelperUi : IDisposable
             (int)vpSize.Y,
             (int)Math.Ceiling(width),
             (int)Math.Ceiling(height),
-            settings.StatusHudX,
-            settings.StatusHudY);
+            effectiveStatusX,
+            effectiveStatusY);
 
         Vector2 topLeft = new(computed.X, computed.Y);
         Vector2 bottomRight = new(topLeft.X + width, topLeft.Y + height);
@@ -500,6 +606,9 @@ internal sealed class Dh5HealersHelperUi : IDisposable
                         _statusDragging = true;
                         _statusDragStartMouse = mouse;
                         _statusDragStartPos = topLeft;
+                        _statusPreviewActive = true;
+                        _statusPreviewX = settings.StatusHudX;
+                        _statusPreviewY = settings.StatusHudY;
                         _statusEditUntil = Math.Max(_statusEditUntil, now + 5.0);
                     }
 
@@ -510,13 +619,17 @@ internal sealed class Dh5HealersHelperUi : IDisposable
                             Vector2 delta = mouse - _statusDragStartMouse;
                             float availW = Math.Max(1f, vpSize.X - width);
                             float availH = Math.Max(1f, vpSize.Y - height);
-                            double nextX = Math.Clamp((_statusDragStartPos.X + delta.X - vpPos.X) / availW, 0.0, 1.0);
-                            double nextY = Math.Clamp((_statusDragStartPos.Y + delta.Y - vpPos.Y) / availH, 0.0, 1.0);
-                            _engine.SaveStatusPosition(nextX, nextY);
+                            _statusPreviewX = Math.Clamp((_statusDragStartPos.X + delta.X - vpPos.X) / availW, 0.0, 1.0);
+                            _statusPreviewY = Math.Clamp((_statusDragStartPos.Y + delta.Y - vpPos.Y) / availH, 0.0, 1.0);
                             _statusEditUntil = Math.Max(_statusEditUntil, now + 5.0);
                         }
                         else if (!ImGui.IsMouseDown(ImGuiMouseButton.Left))
                         {
+                            if (_statusPreviewActive)
+                            {
+                                _engine.SaveStatusPosition(_statusPreviewX, _statusPreviewY);
+                                _statusPreviewActive = false;
+                            }
                             _statusDragging = false;
                         }
                     }
@@ -544,7 +657,7 @@ internal sealed class Dh5HealersHelperUi : IDisposable
 
         bool twoCols = sorted.Length > 6;
         float rowHeight = 32f; // Strictly >= 28px WCAG 2.5.8 target size
-        float cardWidth = twoCols ? 196f : 230f;
+        float cardWidth = twoCols ? 216f : 250f;
         int rows = twoCols ? (sorted.Length + 1) / 2 : Math.Max(1, sorted.Length);
         float panelWidth = (twoCols ? (cardWidth * 2f) + 18f : cardWidth + 14f);
         float panelHeight = 30f + (rows * (rowHeight + 4f)) + 8f;
@@ -655,7 +768,12 @@ internal sealed class Dh5HealersHelperUi : IDisposable
         float pulse)
     {
         bool muted = _engine.IsPlayerMuted(member.Id, member.Name);
-        bool low = !muted && member.Connected && !member.IsDeadOrDown && !member.IsTrulyDead
+        bool raiseLockedOut = member.IsTrulyDead && _engine.IsRaiseLockedOut(member.Id);
+        bool warded = member.IsTrulyDead && member.IsRaiseWarded;
+        bool healBlocked = !member.IsTrulyDead && member.IsHealBlocked;
+        bool outOfRange = member.IsOutOfRange;
+        bool nonActionable = muted || !member.Connected || !member.IsActionableTarget || raiseLockedOut;
+        bool low = !nonActionable && !member.IsDeadOrDown && !member.IsTrulyDead
             && member.MaxHitPoints > 0 && member.EffectivePercent(settings.IncludeTempHpInThreshold) <= settings.HpThresholdPercent;
 
         Vector2 topLeft = ImGui.GetCursorScreenPos();
@@ -667,7 +785,7 @@ internal sealed class Dh5HealersHelperUi : IDisposable
         // Click-to-cast / select / mute interaction (zero target loss on Left-Click!)
         if (ImGui.IsItemClicked(ImGuiMouseButton.Left))
         {
-            if (!_engine.QuickCastOnMember(member, out _))
+            if (!_engine.QuickCastOnMember(member, out _) && member.IsActionableTarget && !raiseLockedOut)
             {
                 _engine.SelectMember(member);
             }
@@ -692,15 +810,17 @@ internal sealed class Dh5HealersHelperUi : IDisposable
         float barBottom = bottomRight.Y - (member.MaxSpellPoints > 0 ? 4f : 1f);
         float fillRight = topLeft.X + (width * hpPct);
 
-        uint fillCol = muted || !member.Connected
+        uint fillCol = muted || !member.Connected || outOfRange || healBlocked
             ? ArgbToImU32(unchecked((int)0x882A303C))
-            : member.IsTrulyDead
-                ? ArgbToImU32(unchecked((int)0xCC2A1538))
-                : member.IsIncapacitated
-                    ? ArgbToImU32(unchecked((int)0xCC960A14))
-                    : low
-                        ? ArgbToImU32(unchecked((int)0xCCB84200))
-                        : ArgbToImU32(unchecked((int)0x99235E42));
+            : warded || raiseLockedOut
+                ? ArgbToImU32(unchecked((int)0x99261C34))
+                : member.IsTrulyDead
+                    ? ArgbToImU32(unchecked((int)0xCC2A1538))
+                    : member.IsIncapacitated
+                        ? ArgbToImU32(unchecked((int)0xCC960A14))
+                        : low
+                            ? ArgbToImU32(unchecked((int)0xCCB84200))
+                            : ArgbToImU32(unchecked((int)0x99235E42));
 
         if (hpPct > 0.001f)
             dl.AddRectFilled(topLeft, new Vector2(fillRight, barBottom), fillCol, 4f);
@@ -722,18 +842,18 @@ internal sealed class Dh5HealersHelperUi : IDisposable
                 dl.AddRectFilled(new Vector2(topLeft.X + 2f, bottomRight.Y - 3f), new Vector2(topLeft.X + 2f + ((width - 4f) * spPct), bottomRight.Y - 1f), ArgbToImU32(unchecked((int)0xFF4DA6FF)));
         }
 
-        // Border with calm-vs-urgent <=1.5Hz pulse for Incap / Low HP
+        // Border with calm-vs-urgent <=1.5Hz pulse for actionable Incap / Low HP only
         uint borderCol;
         float borderThick = 1f;
-        if (member.IsIncapacitated && !muted)
+        if (member.IsIncapacitated && !nonActionable)
         {
             borderCol = ImGui.ColorConvertFloat4ToU32(new Vector4(1f, 0.25f + (0.55f * pulse), 0.28f, 1f));
             borderThick = 2f;
         }
-        else if (member.IsTrulyDead && !muted)
+        else if (member.IsTrulyDead && !muted && !warded && !outOfRange)
         {
             borderCol = ArgbToImU32(BannerPresentation.SoulstoneBorderArgb);
-            borderThick = 1.5f;
+            borderThick = raiseLockedOut ? 1f : 1.5f;
         }
         else if (low)
         {
@@ -746,23 +866,30 @@ internal sealed class Dh5HealersHelperUi : IDisposable
         }
         dl.AddRect(topLeft, bottomRight, borderCol, 4f, borderThick);
 
-        // CVD-safe badge + name + HP/THP text
+        // CVD-safe badge + name + right-aligned status / HP text
         string badge = muted ? "[MUTE] "
             : !member.Connected ? "[OFF] "
+            : warded ? "[WARDED] "
+            : raiseLockedOut ? "[RAISING] "
+            : outOfRange ? "[RANGE] "
+            : healBlocked ? "[NO HEAL] "
             : member.IsTrulyDead ? "[X DEAD] "
             : member.IsIncapacitated ? "[+ INCAP] "
             : low ? "[v LOW] "
             : "";
 
-        string displayName = member.Name.Length > 14 ? member.Name[..14] : member.Name;
+        string displayName = member.Name.Length > 12 ? member.Name[..12] : member.Name;
         string leftLabel = $"{badge}{displayName}";
-        string rightLabel = member.IsTrulyDead
-            ? "RAISE"
+        string rightLabel = warded ? "WARDED"
+            : raiseLockedOut ? "RAISING"
+            : outOfRange ? "OUT OF RANGE"
+            : healBlocked ? "NO HEAL"
+            : member.IsTrulyDead ? "RAISE"
             : member.TempHitPoints > 0
                 ? string.Create(CultureInfo.InvariantCulture, $"{member.Percent:0}% +{member.TempHitPoints}")
                 : string.Create(CultureInfo.InvariantCulture, $"{member.Percent:0}%");
 
-        uint labelCol = muted || !member.Connected ? ImGui.ColorConvertFloat4ToU32(TextMuted) : ImGui.ColorConvertFloat4ToU32(TextPrimary);
+        uint labelCol = nonActionable ? ImGui.ColorConvertFloat4ToU32(TextMuted) : ImGui.ColorConvertFloat4ToU32(TextPrimary);
         ImFontPtr font = ImGui.GetFont();
         Vector2 rightSize = MeasureText(font, 13f, rightLabel);
 
@@ -774,13 +901,42 @@ internal sealed class Dh5HealersHelperUi : IDisposable
             string slotText = member.PartySlotIndex == 0 ? "Self" : member.PartySlotIndex > 0 ? $"Slot F{member.PartySlotIndex}" : "Focus";
             string thpLine = member.TempHitPoints > 0 ? $" (+{member.TempHitPoints} THP)" : "";
             string spLine = member.MaxSpellPoints > 0 ? $"\nSP: {member.SpellPoints}/{member.MaxSpellPoints}" : "";
-            string stateLine = member.IsTrulyDead ? "Dead (Soulstone - Raise Dead)"
+            string stateLine = warded ? "Dead (Resurrect Warded — cannot raise)"
+                : raiseLockedOut ? string.Create(CultureInfo.InvariantCulture, $"Dead (Raising — lockout {_engine.GetRaiseLockoutRemainingSeconds(member.Id):0.0}s)")
+                : member.IsTrulyDead ? "Dead (Soulstone - Raise Dead)"
                 : member.IsIncapacitated ? "Incapacitated (Healable!)"
                 : !member.Connected ? "Disconnected"
                 : muted ? "Muted (session)"
                 : "Alive";
+
+            string rangeLine = "";
+            if (member.DistanceMeters is double dist)
+            {
+                rangeLine = settings.MaxCastRangeMeters > 0.0
+                    ? string.Create(CultureInfo.InvariantCulture, $"\nDistance: {dist:0.#}m / {settings.MaxCastRangeMeters:0.#}m{(outOfRange ? " [OUT OF RANGE]" : "")}")
+                    : string.Create(CultureInfo.InvariantCulture, $"\nDistance: {dist:0.#}m (range filter off)");
+            }
+            else if (outOfRange)
+            {
+                rangeLine = string.Create(CultureInfo.InvariantCulture, $"\nDistance: Out of entity bubble / > {settings.MaxCastRangeMeters:0.#}m [OUT OF RANGE]");
+            }
+
+            string healProfileLine = "";
+            if (member.IsUndeadForm)
+                healProfileLine += "\nForm: Undead (Positive blocked — Negative healing works)";
+            else if (healBlocked)
+                healProfileLine += "\nHeal Block: Positive healing blocked (0% multiplier)";
+            if (member.IsConstructRepairable)
+                healProfileLine += "\nConstruct: Repair healing supported";
+            if (member.PositiveHealingMultiplier is float posM)
+            {
+                string negPart = member.NegativeHealingMultiplier is float negM ? string.Create(CultureInfo.InvariantCulture, $", Neg {negM:0.##}x") : "";
+                string repPart = member.RepairHealingMultiplier is float repM ? string.Create(CultureInfo.InvariantCulture, $", Repair {repM:0.##}x") : "";
+                healProfileLine += string.Create(CultureInfo.InvariantCulture, $"\nHealing Multipliers: Pos {posM:0.##}x{negPart}{repPart}");
+            }
+
             ImGui.SetTooltip(
-                $"{member.Name} [{slotText}] — {stateLine}\nHP: {member.HitPoints}/{member.MaxHitPoints}{thpLine}{spLine}\nLeft-Click: Targetless Heal/Raise • Right-Click: Select (Shift: Focus) • Middle-Click: Mute");
+                $"{member.Name} [{slotText}] — {stateLine}\nHP: {member.HitPoints}/{member.MaxHitPoints}{thpLine}{spLine}{rangeLine}{healProfileLine}\nLeft-Click: Targetless Heal/Raise • Right-Click: Select (Shift: Focus) • Middle-Click: Mute");
         }
     }
 
@@ -804,12 +960,15 @@ internal sealed class Dh5HealersHelperUi : IDisposable
                 int saved = Math.Max(0, view.PeopleSaved);
                 string rank = HealerStats.RankForSaves(saved);
                 ImGui.TextColored(live.PluginEnabled ? EmeraldHealthy : CrimsonAlert, live.PluginEnabled ? "Plugin: ON" : "Plugin: OFF");
-                ImGui.SameLine(0f, 16f);
+                ImGui.SameLine(0f, 14f);
                 ImGui.TextColored(live.HudEnabled ? EmeraldHealthy : AmberWarn, live.HudEnabled ? "Banner: ON" : "Banner: OFF");
-                ImGui.SameLine(0f, 16f);
+                ImGui.SameLine(0f, 14f);
                 ImGui.TextColored(live.RaidHudEnabled ? EmeraldHealthy : TextMuted, live.RaidHudEnabled ? "Raid HUD: ON" : "Raid HUD: OFF");
-                ImGui.SameLine(0f, 16f);
+                ImGui.SameLine(0f, 14f);
                 ImGui.TextColored(SovereignGold, $"Saved: {saved} ({rank})");
+                ImGui.SameLine(0f, 14f);
+                double scanMs = _engine.LastScanDurationMs;
+                ImGui.TextColored(scanMs > 100.0 ? AmberWarn : TextMuted, string.Create(CultureInfo.InvariantCulture, $"Scan: {scanMs:0.0}ms"));
 
                 ImGui.TextColored(TextMuted, FormatGamificationSummary(live));
                 if (!string.IsNullOrWhiteSpace(view.StatusLine))
@@ -821,21 +980,21 @@ internal sealed class Dh5HealersHelperUi : IDisposable
                 if (ImGui.Button(live.PluginEnabled ? "Disable Plugin" : "Enable Plugin"))
                 {
                     _engine.TogglePluginEnabled();
-                    _draft.PluginEnabled = _engine.GetSettings().PluginEnabled;
+                    _draft.PluginEnabled = _engine.ReadSettingsSnapshot().PluginEnabled;
                     _pluginEnabledDirty = false;
                 }
                 ImGui.SameLine();
                 if (ImGui.Button(live.HudEnabled ? "Banner: ON" : "Banner: OFF"))
                 {
                     _engine.ToggleBannerHud();
-                    _draft.HudEnabled = _engine.GetSettings().HudEnabled;
+                    _draft.HudEnabled = _engine.ReadSettingsSnapshot().HudEnabled;
                     _hudEnabledDirty = false;
                 }
                 ImGui.SameLine();
                 if (ImGui.Button("Cycle Mode"))
                 {
                     _engine.CycleMode();
-                    _draft.Mode = _engine.GetSettings().Mode;
+                    _draft.Mode = _engine.ReadSettingsSnapshot().Mode;
                     _modeDirty = false;
                 }
                 ImGui.SameLine();
@@ -891,7 +1050,7 @@ internal sealed class Dh5HealersHelperUi : IDisposable
                         }
                         if (ImGui.BeginTabItem("Targeting & Quick-Cast"))
                         {
-                            try { RenderTargetingAndQuickCastTab(); }
+                            try { RenderTargetingAndQuickCastTab(live, now); }
                             finally { ImGui.EndTabItem(); }
                         }
                         if (ImGui.BeginTabItem("Hotkeys"))
@@ -979,13 +1138,6 @@ internal sealed class Dh5HealersHelperUi : IDisposable
             _draftDirty = true;
         }
         ImGui.SameLine(0f, 16f);
-        bool includeTempHp = _draft.IncludeTempHpInThreshold;
-        if (ImGui.Checkbox("Count Temp HP in alert threshold", ref includeTempHp))
-        {
-            _draft.IncludeTempHpInThreshold = includeTempHp;
-            _draftDirty = true;
-        }
-
         bool suppressTown = _draft.SuppressAlertsInTown;
         if (ImGui.Checkbox("Suppress alerts in town", ref suppressTown))
         {
@@ -1002,45 +1154,63 @@ internal sealed class Dh5HealersHelperUi : IDisposable
                 _draft.HpThresholdPercent = hpPct;
                 _draftDirty = true;
             }
-
-            int hyst = _draft.RecoveryHysteresisPercent;
-            if (ImGui.SliderInt("Recovery Hysteresis %", ref hyst, 0, 20))
-            {
-                _draft.RecoveryHysteresisPercent = hyst;
-                _draftDirty = true;
-            }
-
-            int deadSec = _draft.DeadAlertSeconds;
-            if (ImGui.SliderInt("Dead / Soulstone Alert (s)", ref deadSec, 0, 60))
-            {
-                _draft.DeadAlertSeconds = deadSec;
-                _draftDirty = true;
-            }
-
-            int maxAlert = _draft.MaxAlertSeconds;
-            if (ImGui.SliderInt("Max Alert Timeout (s, 0=inf)", ref maxAlert, 0, 120))
-            {
-                _draft.MaxAlertSeconds = maxAlert;
-                _draftDirty = true;
-            }
-
-            int fallbackDeathHp = _draft.FallbackDeathHp;
-            if (ImGui.DragInt("Fallback Death HP (no LifeState, 0=off)", ref fallbackDeathHp, 10f, LifeStatusEvaluator.MinFallbackDeathHp, LifeStatusEvaluator.MaxFallbackDeathHp, "%d"))
-            {
-                _draft.FallbackDeathHp = Math.Clamp(fallbackDeathHp, LifeStatusEvaluator.MinFallbackDeathHp, LifeStatusEvaluator.MaxFallbackDeathHp);
-                _draftDirty = true;
-            }
-            if (ImGui.IsItemHovered())
-            {
-                ImGui.SetTooltip(
-                    "Out-of-range death HP cutoff when live DDO LifeState and HitPoints_IncapacitatedBonus are unavailable.\n" +
-                    "Live LifeState (Incapacitated vs Dead) ALWAYS overrides this in entity range (even at -300+ HP).\n" +
-                    "Set to 0 to disable HP-only death fallback.");
-            }
         }
         finally
         {
             ImGui.PopItemWidth();
+        }
+
+        if (ImGui.CollapsingHeader("Advanced Triage"))
+        {
+            bool includeTempHp = _draft.IncludeTempHpInThreshold;
+            if (ImGui.Checkbox("Count Temp HP in alert threshold", ref includeTempHp))
+            {
+                _draft.IncludeTempHpInThreshold = includeTempHp;
+                _draftDirty = true;
+            }
+
+            ImGui.PushItemWidth(160f);
+            try
+            {
+                int hyst = _draft.RecoveryHysteresisPercent;
+                if (ImGui.SliderInt("Recovery Hysteresis %", ref hyst, 0, 20))
+                {
+                    _draft.RecoveryHysteresisPercent = hyst;
+                    _draftDirty = true;
+                }
+
+                int deadSec = _draft.DeadAlertSeconds;
+                if (ImGui.SliderInt("Dead / Soulstone Alert (s)", ref deadSec, 0, 60))
+                {
+                    _draft.DeadAlertSeconds = deadSec;
+                    _draftDirty = true;
+                }
+
+                int maxAlert = _draft.MaxAlertSeconds;
+                if (ImGui.SliderInt("Max Alert Timeout (s, 0=inf)", ref maxAlert, 0, 120))
+                {
+                    _draft.MaxAlertSeconds = maxAlert;
+                    _draftDirty = true;
+                }
+
+                int fallbackDeathHp = _draft.FallbackDeathHp;
+                if (ImGui.DragInt("Fallback Death HP (no LifeState, 0=off)", ref fallbackDeathHp, 10f, LifeStatusEvaluator.MinFallbackDeathHp, LifeStatusEvaluator.MaxFallbackDeathHp, "%d"))
+                {
+                    _draft.FallbackDeathHp = Math.Clamp(fallbackDeathHp, LifeStatusEvaluator.MinFallbackDeathHp, LifeStatusEvaluator.MaxFallbackDeathHp);
+                    _draftDirty = true;
+                }
+                if (ImGui.IsItemHovered())
+                {
+                    ImGui.SetTooltip(
+                        "Out-of-range death HP cutoff when live DDO LifeState and HitPoints_IncapacitatedBonus are unavailable.\n" +
+                        "Live LifeState (Incapacitated vs Dead) ALWAYS overrides this in entity range (even at -300+ HP).\n" +
+                        "Set to 0 to disable HP-only death fallback.");
+                }
+            }
+            finally
+            {
+                ImGui.PopItemWidth();
+            }
         }
 
         ImGui.Separator();
@@ -1066,14 +1236,21 @@ internal sealed class Dh5HealersHelperUi : IDisposable
             try
             {
                 bool isMuted = _engine.IsPlayerMuted(m.Id, m.Name);
+                bool raiseLocked = m.IsTrulyDead && _engine.IsRaiseLockedOut(m.Id);
                 string slot = m.PartySlotIndex == 0 ? "Self" : m.PartySlotIndex > 0 ? $"F{m.PartySlotIndex}" : "Ext";
-                string state = m.IsTrulyDead ? "DEAD (Soulstone)"
+                string state = m.IsTrulyDead && m.IsRaiseWarded ? "WARDED"
+                    : raiseLocked ? "RAISING"
+                    : m.IsTrulyDead ? "DEAD (Soulstone)"
                     : m.IsIncapacitated ? "INCAP (Healable)"
                     : !m.Connected ? "OFFLINE"
                     : string.Create(CultureInfo.InvariantCulture, $"{m.Percent:0}%");
                 string thp = m.TempHitPoints > 0 ? $" +{m.TempHitPoints} THP" : "";
+                string tags = "";
+                if (m.IsOutOfRange) tags += " [RANGE]";
+                if (!m.IsTrulyDead && m.IsHealBlocked) tags += " [NO HEAL]";
+                if (isMuted) tags += " [MUTED]";
 
-                Vector4 col = isMuted ? TextMuted
+                Vector4 col = isMuted || !m.IsActionableTarget || raiseLocked ? TextMuted
                     : m.IsTrulyDead ? SpectralViolet
                     : m.IsIncapacitated ? CrimsonAlert
                     : EmeraldHealthy;
@@ -1087,11 +1264,11 @@ internal sealed class Dh5HealersHelperUi : IDisposable
                     _draft.Mode = TrackingMode.SinglePlayer;
                     _draft.FocusedPlayerId = m.Id;
                     _draft.FocusedPlayerName = m.Name;
-                    _focusEditedInDraft = true;
-                    _modeDirty = true;
+                    _focusEditedInDraft = false;
+                    _modeDirty = false;
                 }
                 ImGui.SameLine();
-                ImGui.TextColored(col, $"[{slot}] {m.Name}: {m.HitPoints}/{m.MaxHitPoints}{thp} ({state}){(isMuted ? " [MUTED]" : "")}");
+                ImGui.TextColored(col, $"[{slot}] {m.Name}: {m.HitPoints}/{m.MaxHitPoints}{thp} ({state}){tags}");
             }
             finally
             {
@@ -1175,27 +1352,6 @@ internal sealed class Dh5HealersHelperUi : IDisposable
             _draftDirty = true;
         }
 
-        bool flash = _draft.FlashBanner;
-        if (ImGui.Checkbox("Flash banner", ref flash))
-        {
-            _draft.FlashBanner = flash;
-            _draftDirty = true;
-        }
-        ImGui.SameLine(0f, 16f);
-        bool hpBar = _draft.ShowBannerHpBar;
-        if (ImGui.Checkbox("Show spatial HP bar strip", ref hpBar))
-        {
-            _draft.ShowBannerHpBar = hpBar;
-            _draftDirty = true;
-        }
-        ImGui.SameLine(0f, 16f);
-        bool sound = _draft.SoundOnAlert;
-        if (ImGui.Checkbox("Sound on alert", ref sound))
-        {
-            _draft.SoundOnAlert = sound;
-            _draftDirty = true;
-        }
-
         bool statusHud = _draft.StatusHudEnabled;
         if (ImGui.Checkbox("Status HUD enabled", ref statusHud))
         {
@@ -1237,42 +1393,12 @@ internal sealed class Dh5HealersHelperUi : IDisposable
                 _fontOrOpacityEditedInDraft = true;
                 _draftDirty = true;
             }
-
-            int flashMs = _draft.FlashIntervalMs;
-            if (ImGui.SliderInt("Flash Interval (ms)", ref flashMs, 100, 1000))
-            {
-                _draft.FlashIntervalMs = flashMs;
-                _draftDirty = true;
-            }
-
-            int statusPx = _draft.StatusFontSizePixels;
-            if (ImGui.SliderInt("Status HUD Font (9-48 px)", ref statusPx, 9, 48))
-            {
-                _draft.StatusFontSizePixels = statusPx;
-                _draftDirty = true;
-            }
         }
         finally
         {
             ImGui.PopItemWidth();
         }
 
-        ImGui.Separator();
-        ImGui.TextColored(SovereignGold, "Banner Colors (6 Swatches):");
-        _draft.LowHpBgHex = RenderHexColorPicker("Low HP Background", _draft.LowHpBgHex, Settings.DefaultLowHpBgHex);
-        _draft.LowHpBorderHex = RenderHexColorPicker("Low HP Border", _draft.LowHpBorderHex, Settings.DefaultLowHpBorderHex);
-        _draft.CriticalBgHex = RenderHexColorPicker("Critical / Incap Background", _draft.CriticalBgHex, Settings.DefaultCriticalBgHex);
-        _draft.CriticalBorderHex = RenderHexColorPicker("Critical / Incap Border", _draft.CriticalBorderHex, Settings.DefaultCriticalBorderHex);
-        _draft.BannerTextHex = RenderHexColorPicker("Banner Text", _draft.BannerTextHex, Settings.DefaultBannerTextHex);
-        _draft.FlashAltBgHex = RenderHexColorPicker("Flash Alternate Background", _draft.FlashAltBgHex, Settings.DefaultFlashAltBgHex);
-
-        if (ImGui.Button("Reset Colors"))
-        {
-            _draft.ResetBannerColors();
-            _draftDirty = true;
-            _settingsStatus = "Banner colors restored to defaults. Click Save to apply.";
-        }
-        ImGui.SameLine();
         if (ImGui.Button("Reset HUD Positions"))
         {
             _draft.HudX = 0.50;
@@ -1285,9 +1411,71 @@ internal sealed class Dh5HealersHelperUi : IDisposable
             _draftDirty = true;
             _settingsStatus = "HUD positions reset to defaults. Click Save to apply.";
         }
+
+        ImGui.Separator();
+        if (ImGui.CollapsingHeader("Advanced Banner & Colors"))
+        {
+            bool flash = _draft.FlashBanner;
+            if (ImGui.Checkbox("Flash banner", ref flash))
+            {
+                _draft.FlashBanner = flash;
+                _draftDirty = true;
+            }
+            ImGui.SameLine(0f, 16f);
+            bool hpBar = _draft.ShowBannerHpBar;
+            if (ImGui.Checkbox("Show spatial HP bar strip", ref hpBar))
+            {
+                _draft.ShowBannerHpBar = hpBar;
+                _draftDirty = true;
+            }
+            ImGui.SameLine(0f, 16f);
+            bool sound = _draft.SoundOnAlert;
+            if (ImGui.Checkbox("Sound on alert", ref sound))
+            {
+                _draft.SoundOnAlert = sound;
+                _draftDirty = true;
+            }
+
+            ImGui.PushItemWidth(160f);
+            try
+            {
+                int flashMs = _draft.FlashIntervalMs;
+                if (ImGui.SliderInt("Flash Interval (ms)", ref flashMs, 100, 1000))
+                {
+                    _draft.FlashIntervalMs = flashMs;
+                    _draftDirty = true;
+                }
+
+                int statusPx = _draft.StatusFontSizePixels;
+                if (ImGui.SliderInt("Status HUD Font (9-48 px)", ref statusPx, 9, 48))
+                {
+                    _draft.StatusFontSizePixels = statusPx;
+                    _draftDirty = true;
+                }
+            }
+            finally
+            {
+                ImGui.PopItemWidth();
+            }
+
+            ImGui.TextColored(SovereignGold, "Banner Colors (6 Swatches):");
+            _draft.LowHpBgHex = RenderHexColorPicker("Low HP Background", _draft.LowHpBgHex, Settings.DefaultLowHpBgHex);
+            _draft.LowHpBorderHex = RenderHexColorPicker("Low HP Border", _draft.LowHpBorderHex, Settings.DefaultLowHpBorderHex);
+            _draft.CriticalBgHex = RenderHexColorPicker("Critical / Incap Background", _draft.CriticalBgHex, Settings.DefaultCriticalBgHex);
+            _draft.CriticalBorderHex = RenderHexColorPicker("Critical / Incap Border", _draft.CriticalBorderHex, Settings.DefaultCriticalBorderHex);
+            _draft.BannerTextHex = RenderHexColorPicker("Banner Text", _draft.BannerTextHex, Settings.DefaultBannerTextHex);
+            _draft.FlashAltBgHex = RenderHexColorPicker("Flash Alternate Background", _draft.FlashAltBgHex, Settings.DefaultFlashAltBgHex);
+
+            if (ImGui.Button("Reset Colors"))
+            {
+                _draft.ResetBannerColors();
+                _draftDirty = true;
+                _settingsStatus = "Banner colors restored to defaults. Click Save to apply.";
+            }
+        }
     }
 
-    private void RenderTargetingAndQuickCastTab()
+    private void RenderTargetingAndQuickCastTab(Settings live, double now)
     {
         bool autoTarget = _draft.AutoTargetOnAlert;
         if (ImGui.Checkbox("Auto-target critical player on alert", ref autoTarget))
@@ -1296,35 +1484,20 @@ internal sealed class Dh5HealersHelperUi : IDisposable
             _draftDirty = true;
         }
 
-        ImGui.PushItemWidth(160f);
+        ImGui.PushItemWidth(180f);
         try
         {
-            int methodIdx = (int)_draft.TargetingMethod;
-            if (ImGui.Combo("Targeting Method", ref methodIdx, TargetMethodLabels, TargetMethodLabels.Length))
+            float maxRange = (float)_draft.MaxCastRangeMeters;
+            if (ImGui.SliderFloat("Max Cast Range (m, 0=off)", ref maxRange, 0.0f, (float)Settings.MaxCastRangeLimitMeters, "%.0f m"))
             {
-                _draft.TargetingMethod = (TargetMethod)methodIdx;
+                _draft.MaxCastRangeMeters = Math.Round(maxRange, 1);
                 _draftDirty = true;
             }
-
-            float cd = (float)_draft.AutoTargetCooldownSeconds;
-            if (ImGui.SliderFloat("Auto-Target Cooldown (s)", ref cd, 0.5f, 30.0f, "%.1f"))
+            if (ImGui.IsItemHovered())
             {
-                _draft.AutoTargetCooldownSeconds = Math.Round(cd, 1);
-                _draftDirty = true;
-            }
-
-            bool restore = _draft.RestorePreviousTargetAfterHeal;
-            if (ImGui.Checkbox("Restore previous target once healed", ref restore))
-            {
-                _draft.RestorePreviousTargetAfterHeal = restore;
-                _draftDirty = true;
-            }
-
-            float delay = (float)_draft.RestoreTargetDelaySeconds;
-            if (ImGui.SliderFloat("Restore Delay (s)", ref delay, 0.0f, 5.0f, "%.1f"))
-            {
-                _draft.RestoreTargetDelaySeconds = Math.Round(delay, 1);
-                _draftDirty = true;
+                ImGui.SetTooltip(
+                    "Skip alerts, auto-target, and Quick-Cast for allies beyond this range (default 30m).\n" +
+                    "Set to 0 (or /hh range off) to disable distance filtering.");
             }
         }
         finally
@@ -1335,38 +1508,632 @@ internal sealed class Dh5HealersHelperUi : IDisposable
         ImGui.TextColored(SovereignGold, _engine.GetRaidKeymapSummary());
 
         ImGui.Separator();
-        ImGui.TextColored(SovereignGold, "DH 5 Targetless Quick-Cast (InvokeHotbar — never drops Boss/Tank target):");
-        ImGui.TextColored(TextMuted, "Set Bar to 0 to disable. Left-click any Triage Raid HUD row or use /hh heal.");
+        ImGui.TextColored(SovereignGold, "Priority Cooldown Quick-Cast Rotation (manual click / hotkey / /hh heal — never drops Boss/Tank target):");
+        ImGui.TextColored(TextMuted, "Tries #1 -> #N in order, skipping skills on server/local cooldown, 0 charges, or low SP.");
 
-        ImGui.PushItemWidth(130f);
+        Dh5HealerEngine.QuickCastReadinessSnapshot readinessSnap = _engine.GetQuickCastReadinessSnapshot();
+
+        RenderPriorityRotationSection(
+            title: "Quick-Heal Priority Rotation",
+            isRaise: false,
+            entries: _draft.QuickHealPriority,
+            liveEntries: live.QuickHealPriority,
+            liveReadiness: readinessSnap.HealReadiness,
+            capturedAtMono: readinessSnap.CapturedAtMono,
+            now: now,
+            setter: updated => _draft.QuickHealPriority = updated,
+            ref _quickAddHealBar,
+            ref _quickAddHealSlot);
+
+        if (ImGui.CollapsingHeader("Quick-Raise Priority Rotation###HH_QuickRaiseRotation"))
+        {
+            RenderPriorityRotationSection(
+                title: null,
+                isRaise: true,
+                entries: _draft.QuickRaisePriority,
+                liveEntries: live.QuickRaisePriority,
+                liveReadiness: readinessSnap.RaiseReadiness,
+                capturedAtMono: readinessSnap.CapturedAtMono,
+                now: now,
+                setter: updated => _draft.QuickRaisePriority = updated,
+                ref _quickAddRaiseBar,
+                ref _quickAddRaiseSlot);
+        }
+
+        ImGui.Separator();
+        RenderSearchableAbilityPicker();
+
+        ImGui.Separator();
+        if (ImGui.CollapsingHeader("Legacy Single-Slot Fallback & Advanced Targeting"))
+        {
+            ImGui.TextColored(TextMuted, "Used automatically when the matching Priority Rotation above is empty. Set Bar 1-20 for Hotbar mode, or Bar=0 + Spell DID for direct InvokeAction.");
+            ImGui.PushItemWidth(130f);
+            try
+            {
+                int healBar = _draft.QuickHealHotbar;
+                if (ImGui.SliderInt("Quick-Heal Bar (0=Spell/Off, 1-20)", ref healBar, 0, 20))
+                {
+                    _draft.QuickHealHotbar = healBar;
+                    _draftDirty = true;
+                }
+                ImGui.SameLine(0f, 12f);
+                int healSlot = _draft.QuickHealSlot;
+                if (ImGui.SliderInt("Heal Slot (1-10)", ref healSlot, 1, 10))
+                {
+                    _draft.QuickHealSlot = healSlot;
+                    _draftDirty = true;
+                }
+
+                int raiseBar = _draft.QuickRaiseHotbar;
+                if (ImGui.SliderInt("Quick-Raise Bar (0=Spell/Off, 1-20)", ref raiseBar, 0, 20))
+                {
+                    _draft.QuickRaiseHotbar = raiseBar;
+                    _draftDirty = true;
+                }
+                ImGui.SameLine(0f, 12f);
+                int raiseSlot = _draft.QuickRaiseSlot;
+                if (ImGui.SliderInt("Raise Slot (1-10)", ref raiseSlot, 1, 10))
+                {
+                    _draft.QuickRaiseSlot = raiseSlot;
+                    _draftDirty = true;
+                }
+            }
+            finally
+            {
+                ImGui.PopItemWidth();
+            }
+
+            ImGui.Separator();
+            ImGui.PushItemWidth(160f);
+            try
+            {
+                int methodIdx = (int)_draft.TargetingMethod;
+                if (ImGui.Combo("Targeting Method", ref methodIdx, TargetMethodLabels, TargetMethodLabels.Length))
+                {
+                    _draft.TargetingMethod = (TargetMethod)methodIdx;
+                    _draftDirty = true;
+                }
+
+                float cd = (float)_draft.AutoTargetCooldownSeconds;
+                if (ImGui.SliderFloat("Auto-Target Cooldown (s)", ref cd, 0.5f, 30.0f, "%.1f"))
+                {
+                    _draft.AutoTargetCooldownSeconds = Math.Round(cd, 1);
+                    _draftDirty = true;
+                }
+
+                bool restore = _draft.RestorePreviousTargetAfterHeal;
+                if (ImGui.Checkbox("Restore previous target once healed", ref restore))
+                {
+                    _draft.RestorePreviousTargetAfterHeal = restore;
+                    _draftDirty = true;
+                }
+
+                float delay = (float)_draft.RestoreTargetDelaySeconds;
+                if (ImGui.SliderFloat("Restore Delay (s)", ref delay, 0.0f, 5.0f, "%.1f"))
+                {
+                    _draft.RestoreTargetDelaySeconds = Math.Round(delay, 1);
+                    _draftDirty = true;
+                }
+            }
+            finally
+            {
+                ImGui.PopItemWidth();
+            }
+
+            ImGui.Separator();
+            ImGui.TextColored(SovereignGold, "Direct Known Spell Mode (InvokeAction when Hotbar = 0):");
+            if (ImGui.Button("Scan Spellbook"))
+            {
+                _scannedSpells = _engine.ScanKnownSpells();
+                _spellScanStatus = _scannedSpells.Length > 0
+                    ? $"Found {_scannedSpells.Length} known/prepared spell(s)."
+                    : "No spells returned (log into a caster character and retry).";
+            }
+            ImGui.SameLine();
+            ImGui.TextColored(TextMuted, _spellScanStatus);
+
+            ImGui.PushItemWidth(160f);
+            try
+            {
+                int healDid = _draft.QuickHealSpellDid;
+                if (ImGui.InputInt("Quick-Heal Spell DID (0=Off)", ref healDid))
+                {
+                    ApplySpellDidToDraft(_draft, isRaise: false, healDid);
+                    _draftDirty = true;
+                }
+                if (_scannedSpells.Length > 0)
+                {
+                    ImGui.SameLine();
+                    RenderKnownSpellPicker("##HealSpellPick", _draft.QuickHealSpellDid, did =>
+                    {
+                        ApplySpellDidToDraft(_draft, isRaise: false, (int)did);
+                        _draftDirty = true;
+                    });
+                }
+
+                int raiseDid = _draft.QuickRaiseSpellDid;
+                if (ImGui.InputInt("Quick-Raise Spell DID (0=Off)", ref raiseDid))
+                {
+                    ApplySpellDidToDraft(_draft, isRaise: true, raiseDid);
+                    _draftDirty = true;
+                }
+                if (_scannedSpells.Length > 0)
+                {
+                    ImGui.SameLine();
+                    RenderKnownSpellPicker("##RaiseSpellPick", _draft.QuickRaiseSpellDid, did =>
+                    {
+                        ApplySpellDidToDraft(_draft, isRaise: true, (int)did);
+                        _draftDirty = true;
+                    });
+                }
+            }
+            finally
+            {
+                ImGui.PopItemWidth();
+            }
+        }
+    }
+
+    private void RenderPriorityRotationSection(
+        string? title,
+        bool isRaise,
+        QuickCastEntry[]? entries,
+        QuickCastEntry[]? liveEntries,
+        QuickCastReadiness[]? liveReadiness,
+        double capturedAtMono,
+        double now,
+        Action<QuickCastEntry[]> setter,
+        ref int addBar,
+        ref int addSlot)
+    {
+        if (!string.IsNullOrEmpty(title))
+            ImGui.TextColored(SovereignGold, title);
+
+        QuickCastEntry[] list = entries ?? Array.Empty<QuickCastEntry>();
+        string idScope = isRaise ? "raise_rot" : "heal_rot";
+
+        ImGui.PushID(idScope);
         try
         {
-            int healBar = _draft.QuickHealHotbar;
-            if (ImGui.SliderInt("Quick-Heal Bar (0=Off, 1-20)", ref healBar, 0, 20))
+            if (list.Length == 0)
             {
-                _draft.QuickHealHotbar = healBar;
-                _draftDirty = true;
+                ImGui.TextColored(TextMuted, "Empty — falls back to Legacy Hotbar / Spell DID below, or add skills from the Ability Picker.");
             }
-            ImGui.SameLine(0f, 12f);
-            int healSlot = _draft.QuickHealSlot;
-            if (ImGui.SliderInt("Heal Slot (1-10)", ref healSlot, 1, 10))
+            else
             {
-                _draft.QuickHealSlot = healSlot;
-                _draftDirty = true;
+                int moveUpIdx = -1;
+                int moveDownIdx = -1;
+                int removeIdx = -1;
+
+                for (int i = 0; i < list.Length; i++)
+                {
+                    QuickCastEntry entry = list[i];
+                    ImGui.PushID(i);
+                    try
+                    {
+                        ImGui.TextColored(SovereignGold, string.Create(CultureInfo.InvariantCulture, $"#{i + 1}"));
+                        ImGui.SameLine(0f, 6f);
+
+                        bool enabled = entry.Enabled;
+                        if (ImGui.Checkbox("##en", ref enabled))
+                        {
+                            var updated = (QuickCastEntry[])list.Clone();
+                            updated[i] = entry with { Enabled = enabled };
+                            setter(updated);
+                            list = updated;
+                            entry = updated[i];
+                            _draftDirty = true;
+                        }
+                        ImGui.SameLine(0f, 6f);
+
+                        QuickCastReadiness? liveStatus = FindLiveReadinessForEntry(entry, liveEntries, liveReadiness);
+                        var (badgeText, badgeCol) = FormatLiveReadinessBadge(entry, liveStatus, capturedAtMono, now);
+                        ImGui.TextColored(badgeCol, $"[{badgeText}]");
+                        ImGui.SameLine(0f, 8f);
+
+                        ImGui.Text(entry.FormatLabel());
+                        ImGui.SameLine(0f, 10f);
+
+                        ImGui.PushItemWidth(58f);
+                        try
+                        {
+                            float cdSec = (float)entry.CooldownSeconds;
+                            if (ImGui.InputFloat("##cd", ref cdSec, 0f, 0f, "%.1f"))
+                            {
+                                double clamped = double.IsFinite(cdSec) ? Math.Clamp(Math.Round(cdSec, 2), 0.0, 600.0) : 0.0;
+                                var updated = (QuickCastEntry[])list.Clone();
+                                updated[i] = entry with { CooldownSeconds = clamped };
+                                setter(updated);
+                                list = updated;
+                                _draftDirty = true;
+                            }
+                            if (ImGui.IsItemHovered())
+                                ImGui.SetTooltip("CD(s) override (0 = auto-detect from DDO weenie + live server timers)");
+                        }
+                        finally
+                        {
+                            ImGui.PopItemWidth();
+                        }
+
+                        ImGui.SameLine(0f, 4f);
+                        if (ImGui.SmallButton("^") && i > 0)
+                            moveUpIdx = i;
+                        ImGui.SameLine(0f, 2f);
+                        if (ImGui.SmallButton("v") && i < list.Length - 1)
+                            moveDownIdx = i;
+                        ImGui.SameLine(0f, 4f);
+                        if (ImGui.SmallButton("X"))
+                            removeIdx = i;
+                    }
+                    finally
+                    {
+                        ImGui.PopID();
+                    }
+                }
+
+                if (moveUpIdx > 0)
+                {
+                    var updated = (QuickCastEntry[])list.Clone();
+                    (updated[moveUpIdx - 1], updated[moveUpIdx]) = (updated[moveUpIdx], updated[moveUpIdx - 1]);
+                    setter(updated);
+                    _draftDirty = true;
+                }
+                else if (moveDownIdx >= 0 && moveDownIdx < list.Length - 1)
+                {
+                    var updated = (QuickCastEntry[])list.Clone();
+                    (updated[moveDownIdx], updated[moveDownIdx + 1]) = (updated[moveDownIdx + 1], updated[moveDownIdx]);
+                    setter(updated);
+                    _draftDirty = true;
+                }
+                else if (removeIdx >= 0 && removeIdx < list.Length)
+                {
+                    var updated = new QuickCastEntry[list.Length - 1];
+                    for (int r = 0, w = 0; r < list.Length; r++)
+                    {
+                        if (r != removeIdx) updated[w++] = list[r];
+                    }
+                    setter(updated);
+                    _draftDirty = true;
+                }
             }
 
-            int raiseBar = _draft.QuickRaiseHotbar;
-            if (ImGui.SliderInt("Quick-Raise Bar (0=Off, 1-20)", ref raiseBar, 0, 20))
+            if (list.Length < Settings.MaxQuickCastPriorityEntries)
             {
-                _draft.QuickRaiseHotbar = raiseBar;
-                _draftDirty = true;
+                ImGui.PushItemWidth(68f);
+                try
+                {
+                    ImGui.InputInt("Bar##add_bar", ref addBar, 1, 1);
+                    addBar = Math.Clamp(addBar, 1, 20);
+                    ImGui.SameLine(0f, 6f);
+                    ImGui.InputInt("Slot##add_slot", ref addSlot, 1, 1);
+                    addSlot = Math.Clamp(addSlot, 1, 10);
+                }
+                finally
+                {
+                    ImGui.PopItemWidth();
+                }
+
+                ImGui.SameLine(0f, 8f);
+                if (ImGui.SmallButton("+ Add Hotbar Slot"))
+                {
+                    var added = new QuickCastEntry(addBar, addSlot, 0, "", 0.0, true);
+                    if (AddQuickCastEntryToDraft(_draft, isRaise, added, out string msg))
+                        _draftDirty = true;
+                    _settingsStatus = msg;
+                }
             }
-            ImGui.SameLine(0f, 12f);
-            int raiseSlot = _draft.QuickRaiseSlot;
-            if (ImGui.SliderInt("Raise Slot (1-10)", ref raiseSlot, 1, 10))
+        }
+        finally
+        {
+            ImGui.PopID();
+        }
+    }
+
+    private void RenderSearchableAbilityPicker()
+    {
+        ImGui.TextColored(SovereignGold, "Searchable Build & Hotbar Ability Picker:");
+        bool scanRunning = _engine.IsBuildScanRunning;
+        if (ImGui.Button(scanRunning ? "Scanning Build..." : "Scan Build, Trees, Feats & Hotbars") && !scanRunning)
+        {
+            _engine.TriggerBuildAbilityScan();
+        }
+        ImGui.SameLine(0f, 10f);
+        ImGui.TextColored(scanRunning ? AmberWarn : TextMuted, _engine.BuildScanStatus);
+
+        ImGui.PushItemWidth(280f);
+        try
+        {
+            ImGui.InputTextWithHint(
+                "##AbilitySearch",
+                "Search 100s of skills (heal, cocoon, renewal, hands, raise)...",
+                ref _abilitySearchQuery,
+                128u);
+        }
+        finally
+        {
+            ImGui.PopItemWidth();
+        }
+
+        ImGui.SameLine(0f, 10f);
+        ImGui.Checkbox("Non-Harmful Only", ref _abilityNonHarmfulOnly);
+        ImGui.SameLine(0f, 10f);
+        ImGui.PushItemWidth(165f);
+        try
+        {
+            ImGui.Combo("##AbilityCategory", ref _abilityCategoryFilter, AbilityCategoryLabels, AbilityCategoryLabels.Length);
+        }
+        finally
+        {
+            ImGui.PopItemWidth();
+        }
+
+        Dh5HealerEngine.BuildAbilityEntry[] allAbilities = _engine.GetScannedBuildAbilities();
+        if (!ReferenceEquals(allAbilities, _lastScannedAbilitiesRef)
+            || !string.Equals(_abilitySearchQuery, _lastFilterQuery, StringComparison.Ordinal)
+            || _abilityCategoryFilter != _lastFilterCategory
+            || _abilityNonHarmfulOnly != _lastFilterNonHarmful)
+        {
+            _lastScannedAbilitiesRef = allAbilities;
+            _lastFilterQuery = _abilitySearchQuery;
+            _lastFilterCategory = _abilityCategoryFilter;
+            _lastFilterNonHarmful = _abilityNonHarmfulOnly;
+            _cachedFilteredAbilities = Dh5HealerEngine.FilterBuildAbilities(
+                allAbilities,
+                _abilitySearchQuery,
+                _abilityCategoryFilter,
+                _abilityNonHarmfulOnly);
+        }
+
+        Dh5HealerEngine.BuildAbilityEntry[] filtered = _cachedFilteredAbilities;
+        ImGui.TextColored(
+            TextMuted,
+            string.Create(CultureInfo.InvariantCulture, $"Showing {filtered.Length} of {allAbilities.Length} scanned abilities"));
+
+        try
+        {
+            if (ImGui.BeginChild("HH_AbilityPickerList", new Vector2(0f, 185f), ImGuiChildFlags.Borders))
             {
-                _draft.QuickRaiseSlot = raiseSlot;
-                _draftDirty = true;
+                if (filtered.Length == 0)
+                {
+                    ImGui.TextColored(
+                        TextMuted,
+                        allAbilities.Length == 0
+                            ? "Click 'Scan Build, Trees, Feats & Hotbars' while logged in to browse your abilities."
+                            : "No abilities match your search or category filter.");
+                }
+                else
+                {
+                    // Pure-managed O(1) virtualized scroll clipping (zero unsafe code; sub-pixel exact across 500+ skills).
+                    float rowPitch = Math.Max(ImGui.GetTextLineHeightWithSpacing() + 2f, 18f);
+                    float startY = ImGui.GetCursorPosY();
+                    float scrollY = ImGui.GetScrollY();
+                    float viewHeight = ImGui.GetWindowHeight();
+                    int firstVisible = Math.Clamp((int)(scrollY / rowPitch) - 2, 0, filtered.Length);
+                    int visibleCount = (int)Math.Ceiling(viewHeight / rowPitch) + 5;
+                    int lastVisible = Math.Clamp(firstVisible + visibleCount, firstVisible, filtered.Length);
+
+                    for (int i = firstVisible; i < lastVisible; i++)
+                    {
+                        ImGui.SetCursorPosY(startY + (i * rowPitch));
+                        var ability = filtered[i];
+                        ImGui.PushID(i);
+                        try
+                        {
+                            if (ImGui.SmallButton("+ Heal"))
+                            {
+                                var entry = BuildQuickCastEntryFromAbility(ability);
+                                if (AddQuickCastEntryToDraft(_draft, isRaise: false, entry, out string msg))
+                                    _draftDirty = true;
+                                _settingsStatus = msg;
+                            }
+                            ImGui.SameLine(0f, 4f);
+                            if (ImGui.SmallButton("+ Raise"))
+                            {
+                                var entry = BuildQuickCastEntryFromAbility(ability);
+                                if (AddQuickCastEntryToDraft(_draft, isRaise: true, entry, out string msg))
+                                    _draftDirty = true;
+                                _settingsStatus = msg;
+                            }
+                            ImGui.SameLine(0f, 8f);
+
+                            Vector4 tagCol = ability.Category switch
+                            {
+                                Dh5HealerEngine.BuildAbilityCategory.Hotbar => SovereignGold,
+                                Dh5HealerEngine.BuildAbilityCategory.Spell => EmeraldHealthy,
+                                Dh5HealerEngine.BuildAbilityCategory.Enhancement => SpectralViolet,
+                                _ => AmberWarn
+                            };
+                            ImGui.TextColored(tagCol, $"[{ability.SourceLabel}]");
+                            ImGui.SameLine(0f, 6f);
+                            ImGui.Text(ability.Name);
+
+                            if (ability.BaseCooldownSeconds > 0.0 || ability.SpCost > 0 || ability.IsHarmful)
+                            {
+                                ImGui.SameLine(0f, 8f);
+                                string metaText = FormatAbilityMetaHint(ability);
+                                ImGui.TextColored(ability.IsHarmful ? CrimsonAlert : TextMuted, $"({metaText})");
+                            }
+                        }
+                        finally
+                        {
+                            ImGui.PopID();
+                        }
+                    }
+
+                    ImGui.SetCursorPosY(startY + (filtered.Length * rowPitch));
+                    ImGui.Dummy(Vector2.Zero);
+                }
+            }
+        }
+        finally
+        {
+            ImGui.EndChild();
+        }
+    }
+
+    private static string FormatAbilityMetaHint(Dh5HealerEngine.BuildAbilityEntry ability)
+    {
+        var parts = new List<string>(3);
+        if (ability.BaseCooldownSeconds > 0.0)
+            parts.Add(string.Create(CultureInfo.InvariantCulture, $"CD {ability.BaseCooldownSeconds:0.#}s"));
+        if (ability.SpCost > 0)
+            parts.Add(string.Create(CultureInfo.InvariantCulture, $"{ability.SpCost} SP"));
+        if (ability.IsHarmful)
+            parts.Add("Harmful");
+        return string.Join(" | ", parts);
+    }
+
+    private static QuickCastEntry BuildQuickCastEntryFromAbility(Dh5HealerEngine.BuildAbilityEntry ability) =>
+        new QuickCastEntry(
+            ability.Hotbar,
+            ability.Slot,
+            ability.ActionDid,
+            ability.Name,
+            0.0,
+            true).Normalize();
+
+    internal static bool AddQuickCastEntryToDraft(Settings draft, bool isRaise, QuickCastEntry rawEntry, out string statusMessage)
+    {
+        ArgumentNullException.ThrowIfNull(draft);
+        QuickCastEntry entry = rawEntry.Normalize();
+        string listName = isRaise ? "Quick-Raise" : "Quick-Heal";
+        if (!entry.IsConfigured)
+        {
+            statusMessage = $"Cannot add unconfigured entry to {listName} rotation.";
+            return false;
+        }
+
+        QuickCastEntry[] current = (isRaise ? draft.QuickRaisePriority : draft.QuickHealPriority) ?? Array.Empty<QuickCastEntry>();
+        if (current.Length >= Settings.MaxQuickCastPriorityEntries)
+        {
+            statusMessage = $"{listName} rotation is full (max {Settings.MaxQuickCastPriorityEntries} entries).";
+            return false;
+        }
+
+        for (int i = 0; i < current.Length; i++)
+        {
+            var e = current[i];
+            if (e.Hotbar == entry.Hotbar && e.Slot == entry.Slot && e.ActionDid == entry.ActionDid)
+            {
+                statusMessage = $"'{entry.FormatLabel()}' is already in {listName} rotation (#{i + 1}).";
+                return false;
+            }
+        }
+
+        var updated = new QuickCastEntry[current.Length + 1];
+        Array.Copy(current, updated, current.Length);
+        updated[current.Length] = entry;
+        if (isRaise)
+            draft.QuickRaisePriority = updated;
+        else
+            draft.QuickHealPriority = updated;
+
+        statusMessage = $"Added '{entry.FormatLabel()}' as #{updated.Length} in {listName} rotation. Click Save to apply.";
+        return true;
+    }
+
+    private static QuickCastReadiness? FindLiveReadinessForEntry(
+        QuickCastEntry entry,
+        QuickCastEntry[]? liveEntries,
+        QuickCastReadiness[]? liveReadiness)
+    {
+        if (liveEntries is null || liveReadiness is null)
+            return null;
+
+        int count = Math.Min(liveEntries.Length, liveReadiness.Length);
+        for (int i = 0; i < count; i++)
+        {
+            var live = liveEntries[i];
+            if (live.Hotbar == entry.Hotbar && live.Slot == entry.Slot && live.ActionDid == entry.ActionDid)
+                return liveReadiness[i];
+        }
+        return null;
+    }
+
+    private (string BadgeText, Vector4 Color) FormatLiveReadinessBadge(
+        QuickCastEntry entry,
+        QuickCastReadiness? liveStatus,
+        double capturedAtMono,
+        double now)
+    {
+        if (!entry.Enabled)
+            return ("OFF", TextMuted);
+
+        if (liveStatus is null)
+            return ("UNSAVED", SovereignGold);
+
+        QuickCastReadiness r = liveStatus.Value;
+        if (r.State == QuickCastReadinessState.OnCooldown)
+        {
+            double elapsed = capturedAtMono > 0.0 && now > capturedAtMono ? now - capturedAtMono : 0.0;
+            double rem = Math.Max(0.0, r.CooldownRemainingSeconds - elapsed);
+            if (rem <= 0.05)
+                return ("READY", EmeraldHealthy);
+            return (string.Create(CultureInfo.InvariantCulture, $"CD {rem:0.0}s"), AmberWarn);
+        }
+
+        return r.State switch
+        {
+            QuickCastReadinessState.Ready => (r.FormatBadge(), EmeraldHealthy),
+            QuickCastReadinessState.NoCharges => ("0 CHG", CrimsonAlert),
+            QuickCastReadinessState.LowSp => ("LOW SP", CrimsonAlert),
+            QuickCastReadinessState.Disabled => ("OFF", TextMuted),
+            _ => ("UNSET", TextMuted)
+        };
+    }
+
+    internal static void ApplySpellDidToDraft(Settings draft, bool isRaise, int rawSpellDid)
+    {
+        ArgumentNullException.ThrowIfNull(draft);
+        int clamped = Math.Max(0, rawSpellDid);
+        if (isRaise)
+        {
+            draft.QuickRaiseSpellDid = clamped;
+            if (clamped > 0)
+                draft.QuickRaiseHotbar = 0;
+        }
+        else
+        {
+            draft.QuickHealSpellDid = clamped;
+            if (clamped > 0)
+                draft.QuickHealHotbar = 0;
+        }
+    }
+
+    private void RenderKnownSpellPicker(string comboId, int currentDid, Action<uint> onSelect)
+    {
+        string preview = "Pick scanned spell...";
+        for (int i = 0; i < _scannedSpells.Length; i++)
+        {
+            if (_scannedSpells[i].Did == (uint)Math.Max(0, currentDid))
+            {
+                preview = _scannedSpells[i].Name;
+                break;
+            }
+        }
+
+        ImGui.PushItemWidth(190f);
+        try
+        {
+            if (ImGui.BeginCombo(comboId, preview))
+            {
+                try
+                {
+                    for (int i = 0; i < _scannedSpells.Length; i++)
+                    {
+                        var sp = _scannedSpells[i];
+                        bool selected = sp.Did == (uint)Math.Max(0, currentDid);
+                        string itemLabel = string.Create(CultureInfo.InvariantCulture, $"{sp.Name} (0x{sp.Did:X})###sp_{sp.Did}");
+                        if (ImGui.Selectable(itemLabel, selected))
+                            onSelect(sp.Did);
+                        if (selected)
+                            ImGui.SetItemDefaultFocus();
+                    }
+                }
+                finally
+                {
+                    ImGui.EndCombo();
+                }
             }
         }
         finally
@@ -1405,8 +2172,8 @@ internal sealed class Dh5HealersHelperUi : IDisposable
 
         ImGui.Separator();
         ImGui.TextColored(SovereignGold, "In-Game Chat Commands (/hh or /healershelper):");
-        ImGui.TextColored(TextMuted, "/hh on|off  •  /hh party  •  /hh focus  •  /hh hp <pct>  •  /hh deathhp <hp|off>  •  /hh banner  •  /hh raid");
-        ImGui.TextColored(TextMuted, "/hh theme <eberron|cannith|feywild>  •  /hh heal  •  /hh target  •  /hh mute <name|clear>  •  /hh score");
+        ImGui.TextColored(TextMuted, "/hh on|off  •  /hh party  •  /hh focus  •  /hh hp <pct>  •  /hh deathhp <hp|off>  •  /hh range <m|off>");
+        ImGui.TextColored(TextMuted, "/hh banner  •  /hh raid  •  /hh theme <eberron|cannith|feywild>  •  /hh heal  •  /hh target  •  /hh mute <name|clear>  •  /hh score");
     }
 
     private void RenderHotkeyRow(int index, string label, HotkeyBinding current, Action<HotkeyBinding> setter)
@@ -1477,7 +2244,7 @@ internal sealed class Dh5HealersHelperUi : IDisposable
         }
 
         // Preserve live stats, HUD coordinates, focus target, wheel-edited font/opacity, and untouched toggles.
-        var live = _engine.GetSettings();
+        var live = _engine.ReadSettingsSnapshot();
         var toSave = _draft.Copy();
         toSave.CopyLiveStatsFrom(live);
         toSave.PluginEnabled = _pluginEnabledDirty ? _draft.PluginEnabled : live.PluginEnabled;

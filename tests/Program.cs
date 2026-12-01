@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Numerics;
 using VoK.HealersHelper;
 
 internal static class Program
@@ -33,6 +35,12 @@ internal static class Program
         TestLifeStatusEvaluatorAndFallbackDeathHp();
         TestUiThemePalettesAndStage2Settings();
         TestOfflineSettingsEngineView();
+        TestHealingAffinityHealBlockAndRaiseWard();
+        TestLocationDistanceAndCastRangeEvaluation();
+        TestActionableTriageAndSortForTriage();
+        TestRaiseLockoutTracker();
+        TestV160SettingsAndHardenedPerCharacterSettingsStore();
+        TestQuickCastPriorityRotationAndCooldownTracker();
 
         Console.WriteLine($"{_count} checks passed.");
         if (_count < 35) throw new Exception($"Expected >= 35 assertions, ran {_count}");
@@ -1393,5 +1401,701 @@ internal static class Program
         {
             if (Directory.Exists(dir)) Directory.Delete(dir, true);
         }
+    }
+
+    private static void TestHealingAffinityHealBlockAndRaiseWard()
+    {
+        Assert(LifeStatusEvaluator.PositiveDamageVulnerabilityPropertyId == 0x10000B60u
+               && LifeStatusEvaluator.NegativeDamageVulnerabilityPropertyId == 0x10000B5Cu
+               && LifeStatusEvaluator.RepairDamageVulnerabilityPropertyId == 0x10001CDEu
+               && LifeStatusEvaluator.DeathIsResurrectWardedPropertyId == 0x1000CD04u,
+            "LifeStatusEvaluator exposes verified DDO healing vulnerability and raise-ward property IDs");
+
+        Assert(!LifeStatusEvaluator.IsPositiveHealBlocked(null)
+               && !LifeStatusEvaluator.IsPositiveHealBlocked(float.NaN)
+               && !LifeStatusEvaluator.IsPositiveHealBlocked(float.PositiveInfinity)
+               && !LifeStatusEvaluator.IsPositiveHealBlocked(float.NegativeInfinity)
+               && !LifeStatusEvaluator.IsPositiveHealBlocked(0.002f)
+               && !LifeStatusEvaluator.IsPositiveHealBlocked(0.5f)
+               && !LifeStatusEvaluator.IsPositiveHealBlocked(1.0f),
+            "IsPositiveHealBlocked treats null, non-finite, and > 0.001f as not heal-blocked");
+
+        Assert(LifeStatusEvaluator.IsPositiveHealBlocked(0.0f)
+               && LifeStatusEvaluator.IsPositiveHealBlocked(0.001f)
+               && LifeStatusEvaluator.IsPositiveHealBlocked(-0.5f),
+            "IsPositiveHealBlocked treats finite <= 0.001f as heal-blocked");
+
+        Assert(!LifeStatusEvaluator.IsRaiseWarded(null)
+               && !LifeStatusEvaluator.IsRaiseWarded(0)
+               && LifeStatusEvaluator.IsRaiseWarded(1)
+               && LifeStatusEvaluator.IsRaiseWarded(-1),
+            "IsRaiseWarded returns true iff raw value is non-zero");
+
+        var livingFleshie = new WatchedMemberSnapshot(
+            1, "Cleric", 120, 200, 0, true, false,
+            PositiveHealingMultiplier: 1.0f, NegativeHealingMultiplier: 0.0f, RepairHealingMultiplier: 0.0f);
+        Assert(!livingFleshie.IsHealBlocked && !livingFleshie.IsUndeadForm
+               && !livingFleshie.IsConstructRepairable && livingFleshie.IsActionableTarget,
+            "normal living character is actionable and neither undead nor construct");
+
+        var livingWithNegValue = new WatchedMemberSnapshot(
+            2, "Human", 120, 200, 1, true, false,
+            PositiveHealingMultiplier: 1.0f, NegativeHealingMultiplier: 1.0f);
+        Assert(!livingWithNegValue.IsUndeadForm && livingWithNegValue.IsActionableTarget,
+            "positive-healable character is never misclassified as IsUndeadForm");
+
+        var paleMaster = new WatchedMemberSnapshot(
+            3, "Lich", 40, 200, 2, true, false,
+            IsHealBlocked: true, PositiveHealingMultiplier: 0.0f, NegativeHealingMultiplier: 1.0f);
+        Assert(paleMaster.IsUndeadForm && !paleMaster.IsConstructRepairable && !paleMaster.IsActionableTarget,
+            "Pale Master shroud reports IsUndeadForm=true and IsActionableTarget=false while alive");
+
+        var curseBlocked = new WatchedMemberSnapshot(
+            4, "Cursed", 40, 200, 3, true, false,
+            IsHealBlocked: true, PositiveHealingMultiplier: 0.0f, NegativeHealingMultiplier: 0.0f);
+        Assert(!curseBlocked.IsUndeadForm && !curseBlocked.IsActionableTarget,
+            "generic anti-heal debuff is non-actionable without flagging IsUndeadForm");
+
+        var warforged = new WatchedMemberSnapshot(
+            5, "Toaster", 80, 200, 4, true, false,
+            PositiveHealingMultiplier: 0.5f, NegativeHealingMultiplier: 0.0f, RepairHealingMultiplier: 1.0f);
+        Assert(warforged.IsConstructRepairable && !warforged.IsUndeadForm && warforged.IsActionableTarget,
+            "Warforged reports IsConstructRepairable=true and remains actionable for positive healing");
+
+        var deadPaleMaster = new WatchedMemberSnapshot(
+            6, "DeadLich", -20, 200, 5, true, true, IsTrulyDead: true,
+            IsHealBlocked: true, IsRaiseWarded: false, PositiveHealingMultiplier: 0.0f, NegativeHealingMultiplier: 1.0f);
+        Assert(deadPaleMaster.IsActionableTarget,
+            "dead Pale Master soulstone without raise-ward remains actionable for Raise Dead");
+
+        var wardedSoulstone = new WatchedMemberSnapshot(
+            7, "WardedSoul", -20, 200, 6, true, true, IsTrulyDead: true, IsRaiseWarded: true);
+        Assert(!wardedSoulstone.IsActionableTarget,
+            "raise-warded dead soulstone is not actionable");
+
+        var outOfRangeAlly = new WatchedMemberSnapshot(
+            8, "FarAlly", 30, 200, 7, true, false, DistanceMeters: 48.0, IsOutOfRange: true);
+        Assert(!outOfRangeAlly.IsActionableTarget,
+            "out-of-range ally is not actionable");
+
+        var disconnectedAlly = new WatchedMemberSnapshot(
+            9, "Offline", 30, 200, 8, false, false);
+        Assert(!disconnectedAlly.IsActionableTarget,
+            "disconnected ally is not actionable");
+
+        var nanMultipliers = new WatchedMemberSnapshot(
+            10, "NanTest", 80, 200, 9, true, false,
+            IsHealBlocked: true,
+            NegativeHealingMultiplier: float.NaN,
+            RepairHealingMultiplier: float.PositiveInfinity);
+        Assert(!nanMultipliers.IsUndeadForm && !nanMultipliers.IsConstructRepairable,
+            "non-finite healing multipliers never trigger IsUndeadForm or IsConstructRepairable");
+    }
+
+    private static void TestLocationDistanceAndCastRangeEvaluation()
+    {
+        Assert(Math.Abs(LocationDistanceCalculator.LandblockSizeMeters - 160.0f) < 0.0001f,
+            "DDO landblock stride constant is 160.0f meters");
+
+        var selfLoc = new LocationSample(1, 100, 0x0A050000u, 10, 5, false, new Vector3(155f, 150f, 10f));
+        var sameBlockTarget = new LocationSample(1, 100, 0x0A050000u, 10, 5, false, new Vector3(158f, 154f, 22f));
+        Assert(LocationDistanceCalculator.TryComputeDistanceMeters(selfLoc, sameBlockTarget, out double sameBlockDist)
+               && Math.Abs(sameBlockDist - 13.0) < 0.001,
+            "TryComputeDistanceMeters computes exact 3D Euclidean distance within same landblock (3-4-12 -> 13m)");
+
+        var crossXTarget = new LocationSample(1, 100, 0x0B050000u, 11, 5, false, new Vector3(5f, 150f, 10f));
+        Assert(LocationDistanceCalculator.TryComputeDistanceMeters(selfLoc, crossXTarget, out double crossXDist)
+               && Math.Abs(crossXDist - 10.0) < 0.001,
+            "TryComputeDistanceMeters applies 160m X landblock stride cleanly across seam");
+
+        var crossYTarget = new LocationSample(1, 100, 0x0A060000u, 10, 6, false, new Vector3(155f, 10f, 10f));
+        Assert(LocationDistanceCalculator.TryComputeDistanceMeters(selfLoc, crossYTarget, out double crossYDist)
+               && Math.Abs(crossYDist - 20.0) < 0.001,
+            "TryComputeDistanceMeters applies 160m Y landblock stride cleanly across seam");
+
+        var diffRegion = new LocationSample(2, 100, 0x0A050000u, 10, 5, false, new Vector3(155f, 150f, 10f));
+        var diffInstance = new LocationSample(1, 200, 0x0A050000u, 10, 5, false, new Vector3(155f, 150f, 10f));
+        var zeroInstance = new LocationSample(1, 0, 0x0A050000u, 10, 5, false, new Vector3(155f, 150f, 10f));
+        var missingPos = new LocationSample(1, 100, 0x0A050000u, 10, 5, false, null);
+        var nanPos = new LocationSample(1, 100, 0x0A050000u, 10, 5, false, new Vector3(float.NaN, 0f, 0f));
+
+        Assert(!LocationDistanceCalculator.TryComputeDistanceMeters(null, sameBlockTarget, out _)
+               && !LocationDistanceCalculator.TryComputeDistanceMeters(selfLoc, null, out _)
+               && !LocationDistanceCalculator.TryComputeDistanceMeters(selfLoc, missingPos, out _)
+               && !LocationDistanceCalculator.TryComputeDistanceMeters(selfLoc, nanPos, out _)
+               && !LocationDistanceCalculator.TryComputeDistanceMeters(selfLoc, diffRegion, out _)
+               && !LocationDistanceCalculator.TryComputeDistanceMeters(selfLoc, diffInstance, out _),
+            "TryComputeDistanceMeters rejects null, missing/NaN positions, different Region, and non-zero different InstanceId");
+
+        Assert(LocationDistanceCalculator.TryComputeDistanceMeters(selfLoc, zeroInstance, out double zeroInstDist)
+               && Math.Abs(zeroInstDist) < 0.001,
+            "TryComputeDistanceMeters allows unset (0) InstanceId in same Region");
+
+        // EvaluateRangeStatus rules
+        Assert(LocationDistanceCalculator.EvaluateRangeStatus(true, false, 30.0, null, null) == (0.0, false),
+            "EvaluateRangeStatus returns (0.0, false) for self regardless of entity/location");
+
+        var disabledRange = LocationDistanceCalculator.EvaluateRangeStatus(false, true, 0.0, selfLoc, crossYTarget);
+        Assert(disabledRange.DistanceMeters.HasValue && Math.Abs(disabledRange.DistanceMeters.Value - 20.0) < 0.001
+               && !disabledRange.IsOutOfRange,
+            "EvaluateRangeStatus with maxCastRangeMeters <= 0 reports distance without marking out-of-range");
+
+        var disabledNoLoc = LocationDistanceCalculator.EvaluateRangeStatus(false, false, 0.0, selfLoc, null);
+        Assert(disabledNoLoc == (null, false),
+            "EvaluateRangeStatus with maxCastRangeMeters <= 0 and missing location returns (null, false)");
+
+        Assert(LocationDistanceCalculator.EvaluateRangeStatus(false, false, 30.0, selfLoc, sameBlockTarget) == (null, true),
+            "EvaluateRangeStatus marks missing live entity as out-of-range when range check enabled");
+
+        var atBoundary = new LocationSample(1, 100, 0x0A050000u, 10, 5, false, new Vector3(185f, 150f, 10f)); // 30.0m
+        var pastBoundary = new LocationSample(1, 100, 0x0A050000u, 10, 5, false, new Vector3(185.1f, 150f, 10f)); // 30.1m
+        var inRangeRes = LocationDistanceCalculator.EvaluateRangeStatus(false, true, 30.0, selfLoc, atBoundary);
+        var outRangeRes = LocationDistanceCalculator.EvaluateRangeStatus(false, true, 30.0, selfLoc, pastBoundary);
+        Assert(inRangeRes.DistanceMeters.HasValue && Math.Abs(inRangeRes.DistanceMeters.Value - 30.0) < 0.001 && !inRangeRes.IsOutOfRange,
+            "EvaluateRangeStatus treats exact maxCastRangeMeters boundary as in-range");
+        Assert(outRangeRes.DistanceMeters.HasValue && outRangeRes.DistanceMeters.Value > 30.0 && outRangeRes.IsOutOfRange,
+            "EvaluateRangeStatus marks distance > maxCastRangeMeters as out-of-range");
+
+        Assert(LocationDistanceCalculator.EvaluateRangeStatus(false, true, 30.0, selfLoc, null) == (null, true),
+            "EvaluateRangeStatus marks null targetLoc as out-of-range when selfLoc has valid Position");
+        Assert(LocationDistanceCalculator.EvaluateRangeStatus(false, true, 30.0, null, null) == (null, false)
+               && LocationDistanceCalculator.EvaluateRangeStatus(false, true, 30.0, missingPos, null) == (null, false)
+               && LocationDistanceCalculator.EvaluateRangeStatus(false, true, 30.0, selfLoc, diffRegion) == (null, false),
+            "EvaluateRangeStatus fails open when selfLoc lacks Position or both locations exist without distance");
+    }
+
+    private static void TestActionableTriageAndSortForTriage()
+    {
+        var state = new HealerState();
+        var settings = new Settings { HpThresholdPercent = 50, RecoveryHysteresisPercent = 3, DeadAlertSeconds = 6, MaxAlertSeconds = 4 };
+
+        var self = new WatchedMemberSnapshot(1, "Self", 200, 200, 0, true, false);
+        var paleMasterLow = new WatchedMemberSnapshot(2, "Lich", 20, 200, 1, true, false, IsHealBlocked: true, PositiveHealingMultiplier: 0f, NegativeHealingMultiplier: 1f);
+        var farIncap = new WatchedMemberSnapshot(3, "FarTank", -5, 200, 2, true, true, IsTrulyDead: false, DistanceMeters: 55.0, IsOutOfRange: true);
+        var wardedDead = new WatchedMemberSnapshot(4, "Warded", -20, 200, 3, true, true, IsTrulyDead: true, IsRaiseWarded: true);
+        var actionableLow = new WatchedMemberSnapshot(5, "Rogue", 80, 200, 4, true, false);
+
+        var view1 = state.Evaluate(new[] { self, paleMasterLow, farIncap, wardedDead, actionableLow }, settings, 10.0);
+        Assert(view1.Severity == BannerSeverity.LowHp && view1.AlertPlayerId == 5 && view1.LowMemberCount == 1,
+            "HealerState skips heal-blocked, out-of-range, and raise-warded allies so actionable ally alerts cleanly");
+
+        var onlyBlockedView = state.Evaluate(new[] { self, paleMasterLow, farIncap, wardedDead }, settings, 11.0);
+        Assert(onlyBlockedView.Severity == BannerSeverity.None && onlyBlockedView.LowMemberCount == 0,
+            "HealerState stays idle when only non-actionable allies are injured/down/dead");
+
+        // When raise-ward expires on dead soulstone, fresh DEAD — RAISE alert fires immediately!
+        var unwardedDead = wardedDead with { IsRaiseWarded = false };
+        var raiseView = state.Evaluate(new[] { self, unwardedDead }, settings, 20.0);
+        Assert(raiseView.Severity == BannerSeverity.CriticalDown && raiseView.IsSoulstone && raiseView.AlertPlayerId == 4,
+            "clearing IsRaiseWarded on dead soulstone triggers fresh RAISE DEAD alert");
+
+        // Dead Pale Master without raise-ward IS actionable and alerts for Raise Dead.
+        var deadLich = new WatchedMemberSnapshot(6, "DeadLich", -25, 200, 5, true, true, IsTrulyDead: true, IsHealBlocked: true, IsRaiseWarded: false);
+        var deadLichView = new HealerState().Evaluate(new[] { self, deadLich }, settings, 25.0);
+        Assert(deadLichView.Severity == BannerSeverity.CriticalDown && deadLichView.IsSoulstone && deadLichView.AlertPlayerId == 6,
+            "dead heal-blocked Pale Master without raise-ward alerts for Raise Dead");
+
+        // Going out-of-range / heal-blocked clears _lowHpActive and _lowHpFirstAt latch!
+        var latchState = new HealerState();
+        var ally40 = new WatchedMemberSnapshot(10, "Bard", 80, 200, 1, true, false);
+        var ally40Out = ally40 with { IsOutOfRange = true, DistanceMeters = 45.0 };
+        var ally51 = new WatchedMemberSnapshot(10, "Bard", 102, 200, 1, true, false); // 51% (>50% threshold, <53% hysteresis)
+        Assert(latchState.Evaluate(new[] { self, ally40 }, settings, 100.0).Severity == BannerSeverity.LowHp,
+            "actionable ally at 40% starts low-HP latch");
+        Assert(latchState.Evaluate(new[] { self, ally40Out }, settings, 102.0).Severity == BannerSeverity.None,
+            "moving out-of-range silences alert and clears low-HP latch");
+        Assert(latchState.Evaluate(new[] { self, ally51 }, settings, 103.0).Severity == BannerSeverity.None,
+            "returning in-range at 51% does not falsely stay latched from pre-OOR hysteresis");
+        Assert(latchState.Evaluate(new[] { self, ally40 }, settings, 104.0).Severity == BannerSeverity.LowHp
+               && latchState.Evaluate(new[] { self, ally40 }, settings, 107.9).Severity == BannerSeverity.LowHp,
+            "returning in-range at 40% gets fresh MaxAlertSeconds timer (cleared _lowHpFirstAt)");
+
+        // SortForTriage 6-tier ordering:
+        // 0: Actionable Incap -> 1: Actionable Low -> 2: Actionable Healthy -> 3: Actionable Dead Soulstone
+        // -> 4: Blocked / Warded / Out-of-Range -> 5: Muted / Disconnected
+        var actionableIncap = new WatchedMemberSnapshot(11, "Tank", -4, 200, 1, true, true, IsTrulyDead: false);
+        var actionableSoulstone = new WatchedMemberSnapshot(12, "DeadLich", -25, 200, 2, true, true, IsTrulyDead: true, IsHealBlocked: true, IsRaiseWarded: false);
+        var mutedLow = new WatchedMemberSnapshot(13, "Muted", 20, 200, 3, true, false);
+        var offline = new WatchedMemberSnapshot(14, "Offline", 20, 200, 4, false, false);
+
+        var sorted = HealerState.SortForTriage(
+            new[] { offline, mutedLow, wardedDead, paleMasterLow, farIncap, actionableSoulstone, self, actionableLow, actionableIncap },
+            settings,
+            m => m.Id == 13);
+
+        Assert(sorted.Length == 9
+               && sorted[0].Id == 11 // 0: Actionable Incap
+               && sorted[1].Id == 5  // 1: Actionable Low HP
+               && sorted[2].Id == 1  // 2: Actionable Living Healthy
+               && sorted[3].Id == 12 // 3: Actionable Dead Soulstone
+               && sorted[4].Id == 4  // 4: Blocked/Warded/OOR (-10% warded dead)
+               && sorted[5].Id == 3  // 4: Blocked/Warded/OOR (-2.5% OOR incap)
+               && sorted[6].Id == 2  // 4: Blocked/Warded/OOR (10% heal-blocked)
+               && sorted[7].Id == 13 // 5: Muted
+               && sorted[8].Id == 14,// 5: Disconnected
+            "SortForTriage places Blocked/Warded/OOR in tier 4 below actionable tiers 0..3 and above Muted/Disconnected tier 5");
+
+        // Raise-locked dead soulstone is non-actionable: skipped by HealerState.Evaluate in favor of 2nd soulstone
+        // and demoted to Tier 4 by SortForTriage (while IsRaiseLockedOut on a living ally never blocks heals).
+        var lockedDead = new WatchedMemberSnapshot(21, "DeadOne", -40, 200, 1, true, true, IsTrulyDead: true, IsRaiseLockedOut: true);
+        var actionableDead2 = new WatchedMemberSnapshot(22, "DeadTwo", -40, 200, 2, true, true, IsTrulyDead: true, IsRaiseLockedOut: false);
+        var livingWithFlag = new WatchedMemberSnapshot(23, "Living", 60, 200, 3, true, false, IsTrulyDead: false, IsRaiseLockedOut: true);
+        Assert(!lockedDead.IsActionableTarget && actionableDead2.IsActionableTarget && livingWithFlag.IsActionableTarget,
+            "IsRaiseLockedOut marks only truly dead soulstones non-actionable");
+
+        var raiseLockView = new HealerState().Evaluate(new[] { self, lockedDead, actionableDead2 }, settings, 200.0);
+        Assert(raiseLockView.Severity == BannerSeverity.CriticalDown
+               && raiseLockView.IsSoulstone
+               && raiseLockView.AlertPlayerId == 22
+               && raiseLockView.PrimaryText == "DEAD — RAISE DeadTwo",
+            "HealerState skips raise-locked 1st soulstone and promotes actionable 2nd soulstone to banner");
+
+        var onlyLockedView = new HealerState().Evaluate(new[] { self, lockedDead }, settings, 201.0);
+        Assert(onlyLockedView.Severity == BannerSeverity.None && onlyLockedView.AlertPlayerId is null,
+            "HealerState clears banner when sole dead soulstone is raise-locked");
+
+        var sortedRaise = HealerState.SortForTriage(new[] { lockedDead, actionableDead2, self }, settings);
+        Assert(sortedRaise.Length == 3 && sortedRaise[0].Id == 1 && sortedRaise[1].Id == 22 && sortedRaise[2].Id == 21,
+            "SortForTriage ranks actionable 2nd soulstone (tier 3) ahead of raise-locked soulstone (tier 4)");
+
+        // TargetRestoreTracker skips !IsActionableTarget (Pale Master / out-of-range allies) so post-heal Boss
+        // restore is not blocked and auto-target cooldown releases immediately if prior target becomes non-actionable.
+        var restore = new TargetRestoreTracker();
+        var restoreSettings = new Settings
+        {
+            PluginEnabled = true,
+            HpThresholdPercent = 50,
+            RecoveryHysteresisPercent = 3,
+            RestorePreviousTargetAfterHeal = true,
+            RestoreTargetDelaySeconds = 0.2,
+            TargetingMethod = TargetMethod.Auto
+        };
+        var injuredAlly = new WatchedMemberSnapshot(30, "Fighter", 60, 200, 1, true, false);
+        var healedAlly = new WatchedMemberSnapshot(30, "Fighter", 180, 200, 1, true, false);
+        var lowPaleMaster = new WatchedMemberSnapshot(31, "PaleMaster", 40, 200, 2, true, false, IsHealBlocked: true, PositiveHealingMultiplier: 0f, NegativeHealingMultiplier: 1f);
+        var lowFarAlly = new WatchedMemberSnapshot(32, "FarRogue", -10, 200, 3, true, true, IsTrulyDead: false, DistanceMeters: 55.0, IsOutOfRange: true);
+
+        restore.RecordSwitch(0x0300000000000999UL, "RaidBoss", -1, injuredAlly, 53, 10.0);
+        Assert(restore.EvaluateRestore(new[] { self, healedAlly, lowPaleMaster, lowFarAlly }, restoreSettings, 30, BannerSeverity.None, null, false, true, 10.5) is null,
+            "EvaluateRestore observes settle delay first when non-actionable allies are low/down");
+        var restored = restore.EvaluateRestore(new[] { self, healedAlly, lowPaleMaster, lowFarAlly }, restoreSettings, 30, BannerSeverity.None, null, false, true, 10.8);
+        Assert(restored is not null && restored.Value.TargetId == 0x0300000000000999UL,
+            "TargetRestoreTracker restores Boss target even when heal-blocked or out-of-range allies are <= threshold");
+
+        Assert(TargetRestoreTracker.IsPreviousTargetHealedOrGone(new[] { self, lowPaleMaster }, lowPaleMaster.Id, 53)
+               && TargetRestoreTracker.IsPreviousTargetHealedOrGone(new[] { self, lowFarAlly }, lowFarAlly.Id, 53),
+            "IsPreviousTargetHealedOrGone releases cooldown immediately when prior target becomes heal-blocked or out-of-range");
+    }
+
+    private static void TestRaiseLockoutTracker()
+    {
+        Assert(Math.Abs(RaiseLockoutTracker.BurstWindowSeconds - 1.2) < 0.0001
+               && Math.Abs(RaiseLockoutTracker.LockoutSeconds - 4.5) < 0.0001,
+            "RaiseLockoutTracker constants match 1.2s burst window and 4.5s lockout");
+
+        var tracker = new RaiseLockoutTracker();
+        Assert(!tracker.RecordAttempt(0, 10.0) && !tracker.IsLockedOut(0, 10.0)
+               && !tracker.RecordAttempt(ulong.MaxValue, 10.0) && !tracker.IsLockedOut(ulong.MaxValue, 10.0),
+            "RaiseLockoutTracker ignores invalid target IDs 0 and ulong.MaxValue");
+
+        // 1st attempt within burst window allowed and not locked.
+        Assert(!tracker.RecordAttempt(42, 10.0) && !tracker.IsLockedOut(42, 10.0) && !tracker.IsLockedOut(42, 11.1),
+            "1st raise attempt does not lock out target");
+
+        // 2nd attempt within 1.2s locks out until now + 4.5s (11.2 + 4.5 = 15.7).
+        Assert(tracker.RecordAttempt(42, 11.2)
+               && tracker.IsLockedOut(42, 11.2)
+               && tracker.IsLockedOut(42, 15.69)
+               && !tracker.IsLockedOut(42, 15.70),
+            "2nd raise attempt within 1.2s locks out target until now + 4.5s");
+
+        // Locking target 42 does not affect target 99.
+        Assert(!tracker.IsLockedOut(99, 12.0), "lockout is scoped per targetId");
+
+        // Attempt while locked extends lockout to now + 4.5s (13.0 + 4.5 = 17.5).
+        Assert(tracker.RecordAttempt(42, 13.0)
+               && tracker.IsLockedOut(42, 17.49)
+               && !tracker.IsLockedOut(42, 17.50),
+            "attempt while locked extends lockout until now + 4.5s");
+
+        // Attempts spaced > 1.2s apart do not trigger lockout.
+        Assert(!tracker.RecordAttempt(99, 20.0)
+               && !tracker.RecordAttempt(99, 21.25)
+               && !tracker.IsLockedOut(99, 21.25),
+            "raise attempts spaced > 1.2s apart do not lock out");
+
+        // Clear removes lockout immediately for specified target only.
+        tracker.RecordAttempt(99, 21.5); // 0.25s after 21.25 -> locked until 26.0
+        tracker.RecordAttempt(77, 21.5);
+        tracker.RecordAttempt(77, 21.8); // locked until 26.3
+        Assert(tracker.IsLockedOut(99, 22.0) && tracker.IsLockedOut(77, 22.0), "both targets locked before Clear");
+        tracker.Clear(99);
+        Assert(!tracker.IsLockedOut(99, 22.0) && tracker.IsLockedOut(77, 22.0), "Clear unlocks only specified target");
+
+        // PruneAndClearRevived preserves dead locked target, clears revived target, and prunes absent/expired targets.
+        var dead77 = new WatchedMemberSnapshot(77, "DeadAlly", -15, 200, 1, true, true, IsTrulyDead: true);
+        var revived77 = new WatchedMemberSnapshot(77, "DeadAlly", 150, 200, 1, true, false, IsTrulyDead: false);
+        tracker.PruneAndClearRevived(new[] { dead77 }, 23.0);
+        Assert(tracker.IsLockedOut(77, 23.0), "PruneAndClearRevived keeps locked dead soulstone");
+        tracker.PruneAndClearRevived(new[] { revived77 }, 23.5);
+        Assert(!tracker.IsLockedOut(77, 23.5), "PruneAndClearRevived immediately clears revived ally");
+
+        tracker.RecordAttempt(88, 30.0);
+        tracker.RecordAttempt(88, 30.5);
+        tracker.PruneAndClearRevived(Array.Empty<WatchedMemberSnapshot>(), 31.0);
+        Assert(!tracker.IsLockedOut(88, 31.0), "PruneAndClearRevived removes targets absent from party");
+
+        tracker.RecordAttempt(88, 40.0);
+        tracker.RecordAttempt(88, 40.5);
+        tracker.Reset();
+        Assert(!tracker.IsLockedOut(88, 41.0), "Reset clears all raise lockouts");
+    }
+
+    private static void TestV160SettingsAndHardenedPerCharacterSettingsStore()
+    {
+        // 1. New Settings defaults, validation clamping, and Copy().
+        var def = new Settings();
+        Assert(Math.Abs(def.MaxCastRangeMeters - 30.0) < 0.001
+               && def.QuickHealSpellDid == 0
+               && def.QuickRaiseSpellDid == 0,
+            "v1.6.0 Settings properties default to MaxCastRangeMeters=30.0 and spell DIDs=0");
+
+        var invalid = new Settings
+        {
+            MaxCastRangeMeters = double.NaN,
+            QuickHealSpellDid = -42,
+            QuickRaiseSpellDid = -1
+        };
+        invalid.Validate();
+        Assert(Math.Abs(invalid.MaxCastRangeMeters - 30.0) < 0.001
+               && invalid.QuickHealSpellDid == 0
+               && invalid.QuickRaiseSpellDid == 0,
+            "Validate resets NaN MaxCastRangeMeters to 30.0 and clamps negative spell DIDs to 0");
+
+        var lowRange = new Settings { MaxCastRangeMeters = -10.0 };
+        var highRange = new Settings { MaxCastRangeMeters = 500.0 };
+        var zeroRange = new Settings { MaxCastRangeMeters = 0.0 };
+        lowRange.Validate();
+        highRange.Validate();
+        zeroRange.Validate();
+        Assert(lowRange.MaxCastRangeMeters == 0.0
+               && highRange.MaxCastRangeMeters == 150.0
+               && zeroRange.MaxCastRangeMeters == 0.0,
+            "Validate clamps MaxCastRangeMeters to [0.0, 150.0]");
+
+        var custom = new Settings { MaxCastRangeMeters = 45.5, QuickHealSpellDid = 0x70001234, QuickRaiseSpellDid = 0x70005678 };
+        var copied = custom.Copy();
+        Assert(Math.Abs(copied.MaxCastRangeMeters - 45.5) < 0.001
+               && copied.QuickHealSpellDid == 0x70001234
+               && copied.QuickRaiseSpellDid == 0x70005678,
+            "Copy preserves MaxCastRangeMeters, QuickHealSpellDid, and QuickRaiseSpellDid");
+
+        // 2. BuildCharacterKey sanitization and placeholder rejection.
+        Assert(SettingsStore.BuildCharacterKey("Thrane", "Elminster") == "Thrane_Elminster"
+               && SettingsStore.BuildCharacterKey(null, "HealerOne") == "default_HealerOne"
+               && SettingsStore.BuildCharacterKey("Cormyr (64-bit)", "Sir/Heal:Lot*?") == "Cormyr_64-bit_Sir_Heal_Lot",
+            "BuildCharacterKey sanitizes server and character names into safe filename keys");
+
+        Assert(SettingsStore.BuildCharacterKey("Thrane", null) is null
+               && SettingsStore.BuildCharacterKey("Thrane", "   ") is null
+               && SettingsStore.BuildCharacterKey("Thrane", "Self") is null
+               && SettingsStore.BuildCharacterKey("Thrane", "self") is null
+               && SettingsStore.BuildCharacterKey("Thrane", "Player 0x1234ABCD") is null
+               && SettingsStore.BuildCharacterKey("Thrane", "Member 2") is null
+               && SettingsStore.BuildCharacterKey("Thrane", "../../..") is null,
+            "BuildCharacterKey rejects blank, placeholder, and punctuation-only character names");
+
+        // 3. Per-character isolation, shared Theme sync, PID-unique temp cleanup, and .corrupt backup.
+        string dir = Path.Combine(Path.GetTempPath(), "healers-helper-v160-store-" + Guid.NewGuid());
+        try
+        {
+            var warnings = new List<string>();
+            var store = new SettingsStore(dir, msg => warnings.Add(msg));
+
+            var sharedInit = store.Load();
+            sharedInit.HpThresholdPercent = 55;
+            sharedInit.Theme = UiTheme.EberronGold;
+            sharedInit.PeopleSaved = 7;
+            sharedInit.MaxCastRangeMeters = 35.0;
+            sharedInit.QuickHealSpellDid = 111;
+            sharedInit.QuickRaiseSpellDid = 222;
+            store.Save(sharedInit);
+
+            // First LoadForCharacter seeds from healers-helper.json and creates character file.
+            string keyA = SettingsStore.BuildCharacterKey("Thrane", "ClericA")!;
+            string keyB = SettingsStore.BuildCharacterKey("Thrane", "FavoredB")!;
+            var charA = store.LoadForCharacter(keyA);
+            Assert(File.Exists(store.GetCharacterConfigPath(keyA))
+                   && charA.HpThresholdPercent == 55
+                   && charA.PeopleSaved == 7
+                   && Math.Abs(charA.MaxCastRangeMeters - 35.0) < 0.001
+                   && charA.QuickHealSpellDid == 111
+                   && charA.QuickRaiseSpellDid == 222,
+                "first LoadForCharacter seeds from shared healers-helper.json and writes character JSON");
+
+            // Customize ClericA without changing Theme -> shared healers-helper.json must NOT be overwritten.
+            DateTime sharedWriteBefore = File.GetLastWriteTimeUtc(store.ConfigPath);
+            charA.HpThresholdPercent = 70;
+            charA.HudX = 0.22;
+            charA.PeopleSaved = 42;
+            charA.MaxCastRangeMeters = 25.0;
+            charA.QuickHealSpellDid = 1001;
+            store.SaveForCharacter(keyA, charA);
+            Assert(store.Load().HpThresholdPercent == 55 && store.Load().PeopleSaved == 7
+                   && File.GetLastWriteTimeUtc(store.ConfigPath) == sharedWriteBefore,
+                "SaveForCharacter with unchanged Theme leaves shared healers-helper.json untouched");
+
+            // Customize FavoredB independently AND switch Theme to CannithArcane -> updates ONLY shared Theme.
+            var charB = store.LoadForCharacter(keyB);
+            charB.HpThresholdPercent = 35;
+            charB.HudX = 0.80;
+            charB.PeopleSaved = 3;
+            charB.Theme = UiTheme.CannithArcane;
+            charB.QuickRaiseSpellDid = 2002;
+            store.SaveForCharacter(keyB, charB);
+
+            var sharedAfter = store.Load();
+            var reloadedA = store.LoadForCharacter(keyA);
+            var reloadedB = store.LoadForCharacter(keyB);
+            Assert(sharedAfter.Theme == UiTheme.CannithArcane && sharedAfter.HpThresholdPercent == 55 && sharedAfter.PeopleSaved == 7,
+                "SaveForCharacter updates shared Theme only while preserving shared non-theme fields");
+            Assert(reloadedA.HpThresholdPercent == 70 && Math.Abs(reloadedA.HudX - 0.22) < 0.001 && reloadedA.PeopleSaved == 42
+                   && reloadedA.QuickHealSpellDid == 1001 && reloadedA.Theme == UiTheme.CannithArcane,
+                "LoadForCharacter preserves ClericA independent settings/stats while syncing shared Theme");
+            Assert(reloadedB.HpThresholdPercent == 35 && Math.Abs(reloadedB.HudX - 0.80) < 0.001 && reloadedB.PeopleSaved == 3
+                   && reloadedB.QuickRaiseSpellDid == 2002 && reloadedB.Theme == UiTheme.CannithArcane,
+                "LoadForCharacter preserves FavoredB independent settings/stats");
+
+            // No stray .tmp files left behind.
+            Assert(Directory.GetFiles(dir, "*.tmp", SearchOption.AllDirectories).Length == 0,
+                "PID-unique atomic saves leave zero stray .tmp files");
+
+            // Corrupt JSON backup: 1st moves to .corrupt; 2nd preserves 1st .corrupt and moves to .<pid>.corrupt!
+            const string corruptPayload1 = "{ not valid json !!!";
+            File.WriteAllText(store.ConfigPath, corruptPayload1);
+            var recovered1 = store.Load();
+            string corrupt1Path = store.ConfigPath + ".corrupt";
+            Assert(recovered1.HpThresholdPercent == 50
+                   && File.Exists(corrupt1Path)
+                   && File.ReadAllText(corrupt1Path) == corruptPayload1
+                   && warnings.Count == 1,
+                "corrupt ConfigPath backs up to .corrupt, emits warning, and returns fresh defaults");
+
+            const string corruptPayload2 = "null";
+            File.WriteAllText(store.ConfigPath, corruptPayload2);
+            var recovered2 = store.Load();
+            string corrupt2Path = $"{store.ConfigPath}.{Environment.ProcessId}.corrupt";
+            Assert(recovered2.HpThresholdPercent == 50
+                   && File.ReadAllText(corrupt1Path) == corruptPayload1
+                   && File.Exists(corrupt2Path)
+                   && File.ReadAllText(corrupt2Path) == corruptPayload2
+                   && warnings.Count == 2,
+                "second corrupt ConfigPath preserves existing .corrupt and writes .<pid>.corrupt");
+
+            // Corrupt character JSON backs up to .corrupt and still syncs shared Theme.
+            store.Save(new Settings { Theme = UiTheme.FeywildTwilight });
+            string charAPath = store.GetCharacterConfigPath(keyA);
+            File.WriteAllText(charAPath, "{ broken char json");
+            var recoveredChar = store.LoadForCharacter(keyA);
+            Assert(recoveredChar.HpThresholdPercent == 50
+                   && recoveredChar.Theme == UiTheme.FeywildTwilight
+                   && File.Exists(charAPath + ".corrupt")
+                   && warnings.Count == 3,
+                "corrupt character JSON backs up to .corrupt, notifies warning, and syncs shared Theme");
+
+            // OfflineSettingsEngineView corrupt JSON recovery via SettingsStore.
+            string offlineDir = Path.Combine(dir, "offline-corrupt");
+            Directory.CreateDirectory(offlineDir);
+            string offlinePath = Path.Combine(offlineDir, "healers-helper.json");
+            File.WriteAllText(offlinePath, "{ corrupt offline");
+            var offlineWarnings = new List<string>();
+            var offlineView = new OfflineSettingsEngineView(offlineDir, null, w => offlineWarnings.Add(w));
+            Assert(offlineView.GetSettings().HpThresholdPercent == 50
+                   && File.Exists(offlinePath + ".corrupt")
+                   && offlineWarnings.Count == 1,
+                "OfflineSettingsEngineView uses SettingsStore to back up corrupt JSON and warn cleanly");
+
+            // Failed Move cleans up PID-unique temp file in catch.
+            string blockedDir = Path.Combine(dir, "blocked-save");
+            Directory.CreateDirectory(Path.Combine(blockedDir, "healers-helper.json"));
+            var blockedStore = new SettingsStore(blockedDir);
+            bool threw = false;
+            try
+            {
+                blockedStore.Save(new Settings());
+            }
+            catch
+            {
+                threw = true;
+            }
+            Assert(threw && Directory.GetFiles(blockedDir, "*.tmp").Length == 0,
+                "failed atomic Save cleans up PID-unique .tmp file in catch");
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, true);
+        }
+    }
+
+    private static void TestQuickCastPriorityRotationAndCooldownTracker()
+    {
+        // 1. QuickCastEntry normalization, classification, and label formatting.
+        var hb = new QuickCastEntry(2, 4, 0x7001u, "  Heal  ", 6.126, true).Normalize();
+        Assert(hb.IsHotbar && !hb.IsDirectAction && hb.IsConfigured
+               && hb.Hotbar == 2 && hb.Slot == 4 && hb.ActionDid == 0x7001u
+               && hb.Name == "Heal" && Math.Abs(hb.CooldownSeconds - 6.13) < 0.001
+               && hb.FormatLabel() == "Heal (B2S4)",
+            "QuickCastEntry normalizes hotbar entry and formats label with bar/slot");
+
+        var direct = new QuickCastEntry(0, 0, 0x7002u, "Rejuvenation Cocoon", double.NaN, true).Normalize();
+        Assert(!direct.IsHotbar && direct.IsDirectAction && direct.IsConfigured
+               && direct.CooldownSeconds == 0.0
+               && direct.FormatLabel() == "Rejuvenation Cocoon",
+            "QuickCastEntry classifies direct action DID and resets NaN cooldown to 0");
+
+        var unconfigured = new QuickCastEntry(0, 0, 0, "Empty", -5.0, true).Normalize();
+        Assert(!unconfigured.IsConfigured && unconfigured.CooldownSeconds == 0.0,
+            "QuickCastEntry with Hotbar=0 and ActionDid=0 is unconfigured");
+
+        // 2. Settings.QuickHealPriority / QuickRaisePriority validation, cap at 16, Copy() isolation, and JSON round-trip.
+        var s = new Settings
+        {
+            QuickHealHotbar = 3,
+            QuickHealSlot = 5,
+            QuickRaiseHotbar = 0,
+            QuickRaiseSpellDid = 0x7099
+        };
+        Assert(s.QuickHealPriority.Length == 0 && s.QuickRaisePriority.Length == 0,
+            "Settings QuickHealPriority and QuickRaisePriority default to empty arrays");
+
+        // Legacy fallback when priority list is empty.
+        var legacyHealChain = s.GetEffectiveQuickCastChain(isRaise: false);
+        var legacyRaiseChain = s.GetEffectiveQuickCastChain(isRaise: true);
+        Assert(legacyHealChain.Length == 1 && legacyHealChain[0].IsHotbar && legacyHealChain[0].Hotbar == 3 && legacyHealChain[0].Slot == 5,
+            "GetEffectiveQuickCastChain(false) falls back to legacy QuickHealHotbar/Slot when priority list is empty");
+        Assert(legacyRaiseChain.Length == 1 && legacyRaiseChain[0].IsDirectAction && legacyRaiseChain[0].ActionDid == 0x7099u,
+            "GetEffectiveQuickCastChain(true) falls back to legacy QuickRaiseSpellDid when priority list is empty and Hotbar=0");
+
+        // Priority list with disabled entries must NOT fall back to legacy!
+        s.QuickHealPriority =
+        [
+            new QuickCastEntry(1, 1, 0, "DisabledHeal", 0.0, Enabled: false),
+            new QuickCastEntry(0, 0, 0, "InvalidUnconfigured", 0.0, Enabled: true)
+        ];
+        s.Validate();
+        Assert(s.QuickHealPriority.Length == 1 && !s.QuickHealPriority[0].Enabled,
+            "Validate drops unconfigured QuickCastEntry while keeping disabled configured entries");
+        Assert(s.GetEffectiveQuickCastChain(isRaise: false).Length == 0,
+            "GetEffectiveQuickCastChain does NOT fall back to legacy when priority list is non-empty and all entries are disabled");
+
+        // Cap at 16 entries and deep-clone Copy().
+        var twenty = Enumerable.Range(1, 20)
+            .Select(i => new QuickCastEntry(0, 0, (uint)(0x7100 + i), $"Skill {i}", i, Enabled: i % 2 == 1))
+            .ToArray();
+        s.QuickHealPriority = twenty;
+        s.Validate();
+        Assert(s.QuickHealPriority.Length == Settings.MaxQuickCastPriorityEntries,
+            "Validate caps QuickHealPriority at 16 entries");
+        var enabledChain = s.GetEffectiveQuickCastChain(isRaise: false);
+        Assert(enabledChain.Length == 8 && enabledChain[0].ActionDid == 0x7101u && enabledChain[7].ActionDid == 0x710Fu,
+            "GetEffectiveQuickCastChain returns enabled entries in exact priority order");
+
+        var copied = s.Copy();
+        copied.QuickHealPriority[0] = copied.QuickHealPriority[0] with { Name = "Mutated" };
+        Assert(s.QuickHealPriority[0].Name == "Skill 1",
+            "Settings.Copy() deep-clones QuickHealPriority array");
+
+        string storeDir = Path.Combine(Path.GetTempPath(), "healers-helper-qc-store-" + Guid.NewGuid());
+        try
+        {
+            var store = new SettingsStore(storeDir);
+            s.QuickRaisePriority = [new QuickCastEntry(4, 2, 0x7200u, "Resurrection", 12.0, true)];
+            store.Save(s);
+            var loaded = store.Load();
+            Assert(loaded.QuickHealPriority.Length == 16
+                   && loaded.QuickHealPriority[0].ActionDid == 0x7101u
+                   && loaded.QuickRaisePriority.Length == 1
+                   && loaded.QuickRaisePriority[0].Hotbar == 4
+                   && loaded.QuickRaisePriority[0].Slot == 2
+                   && loaded.QuickRaisePriority[0].Name == "Resurrection",
+                "SettingsStore JSON round-trips QuickHealPriority and QuickRaisePriority");
+        }
+        finally
+        {
+            if (Directory.Exists(storeDir)) Directory.Delete(storeDir, true);
+        }
+
+        // 3. QuickCastCooldownTracker: server cooldown + projection, local cooldown, charges, SP, precedence, prune, reset.
+        var tracker = new QuickCastCooldownTracker();
+        var entry1 = new QuickCastEntry(2, 1, 0x8001u, "Heal", 0.0, true);
+        var meta1 = new ResolvedActionMetadata(0x8001u, 0x8001u, "Heal", [0x20000001u], null, 6.0, 35, true, false, false);
+
+        var entry2 = new QuickCastEntry(0, 0, 0x8002u, "Lay on Hands", 0.0, true);
+        var meta2 = new ResolvedActionMetadata(0x8002u, 0x8002u, "Lay on Hands", [0x20000002u], 0x20000010u, 3.0, 0, true, false, false);
+
+        // Ready by default (even when charge property has never been observed yet -> no false-positive block!).
+        tracker.UpdateServerSnapshot(
+            serverTimestamp: 1000.0,
+            timerExpiries: new Dictionary<uint, double> { [0x20000001u] = 0.0 },
+            chargeObservations: new Dictionary<uint, int?> { [0x20000010u] = null },
+            hydrationSucceeded: true,
+            now: 10.0);
+        Assert(tracker.Evaluate(entry1, meta1, currentSelfSp: 100, now: 10.0).IsReady
+               && tracker.Evaluate(entry2, meta2, currentSelfSp: 100, now: 10.0).IsReady,
+            "never-seen missing charge property does not false-positive block QuickCastCooldownTracker");
+
+        // Server cooldown active + monotonic elapsed projection.
+        tracker.UpdateServerSnapshot(
+            serverTimestamp: 1000.0,
+            timerExpiries: new Dictionary<uint, double> { [0x20000001u] = 1004.0 },
+            chargeObservations: new Dictionary<uint, int?> { [0x20000010u] = 2 },
+            hydrationSucceeded: true,
+            now: 20.0);
+        var rServer1 = tracker.Evaluate(entry1, meta1, currentSelfSp: 100, now: 21.5);
+        Assert(rServer1.State == QuickCastReadinessState.OnCooldown
+               && Math.Abs(rServer1.CooldownRemainingSeconds - 2.5) < 0.01,
+            "server cooldown projects monotonic elapsed time accurately (4.0s - 1.5s = 2.5s)");
+        var rServerExpired = tracker.Evaluate(entry1, meta1, currentSelfSp: 100, now: 24.1);
+        Assert(rServerExpired.IsReady,
+            "server cooldown clears once projected serverNow passes expiry");
+
+        // Positive charges observed -> Ready(2), then sparse missing after positive -> NoCharges (0 CHG)!
+        var rCharges2 = tracker.Evaluate(entry2, meta2, currentSelfSp: 0, now: 21.0);
+        Assert(rCharges2.IsReady && rCharges2.RemainingCharges == 2 && rCharges2.FormatBadge() == "READY (2)",
+            "positive charge observation reports Ready with charge badge");
+        tracker.UpdateServerSnapshot(
+            serverTimestamp: 1005.0,
+            timerExpiries: null,
+            chargeObservations: new Dictionary<uint, int?> { [0x20000010u] = null },
+            hydrationSucceeded: true,
+            now: 25.0);
+        var rNoCharges = tracker.Evaluate(entry2, meta2, currentSelfSp: 100, now: 25.0);
+        Assert(rNoCharges.State == QuickCastReadinessState.NoCharges && !rNoCharges.IsReady && rNoCharges.FormatBadge() == "0 CHG",
+            "sparse missing charge property after prior positive value reports NoCharges (0 CHG)");
+
+        // Low SP check (when not on cooldown / no-charges).
+        var rLowSp = tracker.Evaluate(entry1, meta1, currentSelfSp: 20, now: 25.0);
+        Assert(rLowSp.State == QuickCastReadinessState.LowSp && rLowSp.FormatBadge() == "LOW SP",
+            "insufficient SP reports LowSp when skill requires more SP than currentSelfSp");
+        Assert(tracker.Evaluate(entry1, meta1, currentSelfSp: null, now: 25.0).IsReady,
+            "null currentSelfSp fails open as Ready");
+
+        // Local cooldown by hotbar & actionDid, PruneExpiredLocal, and Reset.
+        tracker.RecordLocalUse(2, 1, 0x8001u, 3.0, now: 30.0);
+        var rLocal = tracker.Evaluate(entry1, meta1, currentSelfSp: 100, now: 31.0);
+        Assert(rLocal.State == QuickCastReadinessState.OnCooldown && Math.Abs(rLocal.CooldownRemainingSeconds - 2.0) < 0.01,
+            "RecordLocalUse enforces monotonic cooldown for hotbar and actionDid");
+        // Another entry sharing the same actionDid (e.g. direct spell) also sees the local cooldown!
+        var directSameSpell = new QuickCastEntry(0, 0, 0x8001u, "Heal", 0.0, true);
+        Assert(tracker.Evaluate(directSameSpell, meta1, currentSelfSp: 100, now: 31.0).State == QuickCastReadinessState.OnCooldown,
+            "local cooldown recorded by hotbar ReferenceDid also covers direct-action entry with same DID");
+
+        tracker.PruneExpiredLocal(now: 34.0);
+        Assert(tracker.Evaluate(entry1, meta1, currentSelfSp: 100, now: 34.0).IsReady,
+            "PruneExpiredLocal clears expired local cooldowns");
+
+        tracker.Reset();
+        Assert(tracker.Evaluate(entry2, meta2, currentSelfSp: 100, now: 35.0).IsReady,
+            "Reset clears server timers, local cooldowns, and charge history");
     }
 }

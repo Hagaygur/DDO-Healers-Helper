@@ -1,10 +1,12 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Frozen;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -18,21 +20,74 @@ using VoK.Sdk.Properties;
 namespace VoK.HealersHelper;
 
 // Async, non-blocking DH 5 Beta engine (net10.0, x64, zero WinForms/System.Media).
-// Awaits frame-marshaled SDK calls outside lock(_gate), hydrates LifeState (0x10000E0C),
-// Death_SoulStoneID (0x10001868), and HitPoints_IncapacitatedBonus (0x10008250) live,
-// tracks party connection state via eventProvider.Party, supports targetless InvokeHotbar
-// quick-heal/quick-raise, and handles /hh chat commands.
+// Awaits frame-marshaled SDK calls in a batched 2-wave scan outside lock(_gate), hydrates all 7
+// entity properties live (LifeState, SoulStoneID, IncapBonus, Positive/Negative/Repair multipliers,
+// Death_IsResurrectWarded), publishes lock-free volatile snapshots for the ImGui render thread,
+// debounces disk writes off-thread (250 ms) with per-character profiles, tracks party connection
+// state via eventProvider.Party, supports range/ward/heal-block/lockout-aware targetless
+// InvokeHotbar & InvokeAction quick-heal/quick-raise, and handles /hh chat commands.
 internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
 {
     internal const uint LifeStatePropertyId = LifeStatusEvaluator.DeathLifeStatePropertyId;
     internal const uint SoulStonePropertyId = LifeStatusEvaluator.DeathSoulStoneIdPropertyId;
     internal const uint IncapacitatedBonusPropertyId = LifeStatusEvaluator.HitPointsIncapacitatedBonusPropertyId;
-    private static readonly uint[] LifeStateProps = [LifeStatePropertyId, SoulStonePropertyId, IncapacitatedBonusPropertyId];
+    internal const uint PositiveDamageVulnerabilityPropertyId = LifeStatusEvaluator.PositiveDamageVulnerabilityPropertyId;
+    internal const uint NegativeDamageVulnerabilityPropertyId = LifeStatusEvaluator.NegativeDamageVulnerabilityPropertyId;
+    internal const uint RepairDamageVulnerabilityPropertyId = LifeStatusEvaluator.RepairDamageVulnerabilityPropertyId;
+    internal const uint DeathIsResurrectWardedPropertyId = LifeStatusEvaluator.DeathIsResurrectWardedPropertyId;
+
+    private static readonly uint[] HydratedEntityProps =
+    [
+        LifeStatePropertyId,
+        SoulStonePropertyId,
+        IncapacitatedBonusPropertyId,
+        PositiveDamageVulnerabilityPropertyId,
+        NegativeDamageVulnerabilityPropertyId,
+        RepairDamageVulnerabilityPropertyId,
+        DeathIsResurrectWardedPropertyId
+    ];
 
     private const uint MbIconExclamation = 0x00000030u;
     private const uint CfUnicodeText = 13u;
     private const uint GmemMoveable = 0x0002u;
     private const uint StandardChatChannel = 0x04u;
+    private const int SaveDebounceMs = 250;
+    private const double ErrorLogCooldownSeconds = 30.0;
+    private const double SlowScanThresholdMs = 100.0;
+    private const double SlowScanLogCooldownSeconds = 30.0;
+    private const double KeymapRefreshIntervalSeconds = 5.0;
+    private const double HotbarMapRefreshIntervalSeconds = 2.0;
+    private const int MaxErrorCooldownEntries = 64;
+    private const int MaxMetadataCacheEntries = 2048;
+
+    private const uint SpellMasterPropertyId = 0x100011CBu;
+    private const uint UsageActionDidPropertyId = 0x10001AE9u;
+    private const uint EnhancementCellFeatPropertyId = 0x10005CFDu;
+    private const uint EnhancementCellFeatArrayPropertyId = 0x10005CFBu;
+    private const uint FeatPropertyId = 0x10001801u;
+    private const uint ActionNameStringInfoPropertyId = 0x10001A56u;
+    private const uint ActionIsActivePropertyId = 0x10001AE6u;
+    private const uint ActionIsTogglePropertyId = 0x10001AE5u;
+    private const uint ActionIsHarmfulPropertyId = 0x1000275Cu;
+    private const uint ActionSpCostPropertyId = 0x10003BE4u;
+    private const uint SpellSpCostOverridePropertyId = 0x10002078u;
+    private const uint ActionCooldownDuration1PropertyId = 0x10001DCBu;
+    private const uint ActionCooldownDuration2PropertyId = 0x10001DCCu;
+    private const uint ActionCooldownDuration3PropertyId = 0x10001DCDu;
+    private const uint ActionCooldownTimer1PropertyId = 0x10001DCAu;
+    private const uint ActionCooldownTimer2PropertyId = 0x10001DC6u;
+    private const uint ActionCooldownTimer3PropertyId = 0x10001DC7u;
+    private const uint FeatActivationCounterNamePropertyId = 0x10002253u;
+    private const uint ActionRequiredNonZeroPropId = 0x100041BDu;
+    private const uint GrantedFeatArrayPropertyId = 0x10001510u;
+    private const uint GrantedFeatPropertyId = 0x10001516u;
+    private const uint AdvancementFeatPropertyId = 0x100012EBu;
+    private const uint AdvancementFeatArrayPropertyId = 0x10002125u;
+    private const uint AdvancementGrsFeatTrainedPropertyId = 0x100025BEu;
+    private const uint FeatList1PropertyId = 0x100015EFu;
+    private const uint FeatList2PropertyId = 0x100015F0u;
+    private const uint WeaponSetShortcutType = 18u;
+    private const string DefaultBuildScanStatus = "Click 'Scan Build, Trees, Feats & Hotbars' to browse your character's skills.";
 
     private const int VkShift = 0x10;
     private const int VkControl = 0x11;
@@ -40,7 +95,58 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
     private const int VkLWin = 0x5B;
     private const int VkRWin = 0x5C;
 
+    internal sealed record KnownSpellEntry(uint Did, string Name);
+
+    internal enum BuildAbilityCategory
+    {
+        Hotbar = 0,
+        Spell = 1,
+        Enhancement = 2,
+        Feat = 3
+    }
+
+    internal sealed record BuildAbilityEntry(
+        BuildAbilityCategory Category,
+        string Name,
+        string SourceLabel,
+        int Hotbar,
+        int Slot,
+        uint ActionDid,
+        double BaseCooldownSeconds,
+        int SpCost,
+        bool IsHarmful,
+        bool IsToggle,
+        string SearchText);
+
+    internal sealed record QuickCastReadinessSnapshot(
+        QuickCastReadiness[] HealReadiness,
+        QuickCastReadiness[] RaiseReadiness,
+        QuickCastReadiness LegacyHealReadiness,
+        QuickCastReadiness LegacyRaiseReadiness,
+        double CapturedAtMono)
+    {
+        public static readonly QuickCastReadinessSnapshot Empty = new(
+            Array.Empty<QuickCastReadiness>(),
+            Array.Empty<QuickCastReadiness>(),
+            new QuickCastReadiness(QuickCastReadinessState.Unconfigured),
+            new QuickCastReadiness(QuickCastReadinessState.Unconfigured),
+            0.0);
+    }
+
     private readonly record struct HotkeyEvent(int VirtualKey, bool Ctrl, bool Shift, bool Alt, bool IsDown, double ReceivedAt);
+
+    private sealed record MuteSnapshot(
+        FrozenSet<ulong> Ids,
+        FrozenSet<string> Names,
+        string[] DisplayNames)
+    {
+        public static readonly MuteSnapshot Empty = new(
+            FrozenSet<ulong>.Empty,
+            FrozenSet<string>.Empty,
+            Array.Empty<string>());
+    }
+
+    private sealed record PendingSave(Settings Settings, string? CharacterKey);
 
     private sealed record MemberScanObservation(
         ulong Id,
@@ -55,16 +161,30 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
         bool HasLiveEntity,
         int? LifeStateRaw,
         bool HasSoulstoneProperty,
-        int? LiveIncapBonus);
+        int? LiveIncapBonus,
+        bool IsHealBlocked,
+        bool IsRaiseWarded,
+        double? DistanceMeters,
+        bool IsOutOfRange,
+        float? PositiveHealingMultiplier,
+        float? NegativeHealingMultiplier,
+        float? RepairHealingMultiplier);
 
     private sealed record WorldSnapshot(
         ulong? CharacterId,
+        string? ServerName,
+        string? SelfName,
         bool InTown,
         MemberScanObservation[] Observations,
         int? SelfSpellPoints,
         bool RestoreTargetInRange,
         bool RestoreTargetDeadNonPlayer,
-        HashSet<ulong> InRangeEntityIds);
+        HashSet<ulong> InRangeEntityIds,
+        double ScanDurationMs,
+        double ServerTimestamp,
+        bool SelfHydrationSucceeded,
+        Dictionary<uint, double>? SelfCooldownExpiries,
+        Dictionary<uint, int?>? SelfChargeObservations);
 
     private readonly IDdoGameDataProvider _data;
     private readonly IDdoEventProvider _events;
@@ -74,19 +194,39 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
     private readonly StreakTracker _streakTracker = new();
     private readonly ReflexTracker _reflexTracker = new();
     private readonly TargetRestoreTracker _restoreTracker = new();
+    private readonly RaiseLockoutTracker _raiseLockout = new();
+    private readonly QuickCastCooldownTracker _cooldownTracker = new();
     private readonly HotkeyMatcher _hotkeys = new();
     private readonly ConcurrentQueue<HotkeyEvent> _hotkeyQueue = new();
     private readonly ConcurrentDictionary<ulong, bool> _partyConnected = new();
+    private readonly ConcurrentDictionary<string, long> _errorLogTimestamps = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<uint, ResolvedActionMetadata> _actionMetaCache = new();
     private readonly HashSet<ulong> _mutedIds = new();
     private readonly HashSet<string> _mutedNames = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<ulong> _confirmedDeadIds = new();
     private readonly Dictionary<ulong, int> _cachedIncapBonus = new();
+    private readonly Dictionary<ulong, double> _raiseLockoutMirror = new();
     private readonly object _gate = new();
+    private readonly object _diskLock = new();
+    private readonly object _logLock = new();
     private readonly Timer _timer;
+    private readonly Timer _saveTimer;
 
     private IntPtr _gameWindow;
     private int _gamePid;
     private Settings _settings;
+    private Settings _publishedSettings;
+    private MuteSnapshot _muteSnapshot = MuteSnapshot.Empty;
+    private FrozenDictionary<ulong, double> _raiseLockoutUntil = FrozenDictionary<ulong, double>.Empty;
+    private FrozenDictionary<(int Bar1, int Slot1), uint> _hotbarDidMap = FrozenDictionary<(int Bar1, int Slot1), uint>.Empty;
+    private QuickCastReadinessSnapshot _quickCastReadiness = QuickCastReadinessSnapshot.Empty;
+    private BuildAbilityEntry[] _scannedBuildAbilities = Array.Empty<BuildAbilityEntry>();
+    private string _buildScanStatus = DefaultBuildScanStatus;
+    private int _buildScanRunning;
+    private int _sessionEpoch;
+    private string _raidKeymapSummary = TargetPolicy.EvaluateRaidKeymapReadiness(null).Summary;
+    private string? _activeCharacterKey;
+    private PendingSave? _pendingSave;
     private WatchedMemberSnapshot[] _members = Array.Empty<WatchedMemberSnapshot>();
     private HashSet<ulong> _inRangeEntityIds = new();
     private AlertBannerView _view = new(
@@ -115,13 +255,19 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
     private ulong? _character;
     private long _characterIdBits;
     private long _lastSelfCastAtBits = BitConverter.DoubleToInt64Bits(double.NegativeInfinity);
+    private long _lastScanDurationMsBits;
+    private int _lastScanMemberCount;
+    private bool _loggedFirstPartyScan;
+    private int _lastLoggedPartyCount = -1;
+    private double _lastSlowScanLogAt = -100.0;
+    private double _lastKeymapRefreshAt = double.NegativeInfinity;
+    private double _lastHotbarMapRefreshAt = double.NegativeInfinity;
     private int? _prevSelfSp;
     private long _lastSoundGen;
     private long _lastAutoTargetGen;
     private ulong _lastAutoTargetPlayerId;
     private double _nextAutoAllowedAt;
     private string _lastTargetStatus = "Targeting ready";
-    private double _lastErrorLog = -100;
     private string? _pendingUiClipboardText;
 
     // Pending restore target metadata snapshot for async entity hydration on next tick.
@@ -134,12 +280,19 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
     public IntPtr GameWindow => Volatile.Read(ref _gameWindow);
     public int SettingsRevision => Volatile.Read(ref _settingsRevision);
     public int PeopleSaved => Volatile.Read(ref _view).PeopleSaved;
+    internal double LastScanDurationMs => BitConverter.Int64BitsToDouble(Volatile.Read(ref _lastScanDurationMsBits));
+    internal int LastScanMemberCount => Volatile.Read(ref _lastScanMemberCount);
+    internal string? ActiveCharacterKey => Volatile.Read(ref _activeCharacterKey);
+    internal QuickCastReadinessSnapshot GetQuickCastReadinessSnapshot() => Volatile.Read(ref _quickCastReadiness);
+    internal BuildAbilityEntry[] GetScannedBuildAbilities() => Volatile.Read(ref _scannedBuildAbilities);
+    internal bool IsBuildScanRunning => Volatile.Read(ref _buildScanRunning) != 0;
+    internal string BuildScanStatus => Volatile.Read(ref _buildScanStatus);
 
     public Dh5HealerEngine(IDdoGameDataProvider data, IDdoEventProvider events, string folder)
     {
         _data = data ?? throw new ArgumentNullException(nameof(data));
         _events = events ?? throw new ArgumentNullException(nameof(events));
-        _store = new SettingsStore(folder);
+        _store = new SettingsStore(folder, Log);
 
         IntPtr initialWindow = SafeGetGameWindowHandle(data);
         Volatile.Write(ref _gameWindow, initialWindow);
@@ -155,15 +308,21 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
             Log("Settings could not be loaded; defaults in use: " + e.Message);
         }
 
+        _settings.Validate();
+        _publishedSettings = _settings;
         _pluginEnabledFlag = _settings.PluginEnabled;
         _view = _view with { PluginEnabled = _settings.PluginEnabled, PeopleSaved = _settings.PeopleSaved };
+
+        RefreshRaidKeymapSummary();
+        RefreshHotbarDidMap();
+        PublishQuickCastReadinessLocked(Now);
 
         // Subscribe to DH 5 events (each callback becomes a no-op once disposed).
         _events.KeyDown?.AddHandler(OnSdkKeyDown);
         _events.KeyUp?.AddHandler(OnSdkKeyUp);
         _events.OnLogin?.AddHandler(_ => OnSessionReset());
         _events.OnLogout?.AddHandler(() => OnSessionReset());
-        _events.OnHotbarUsage?.AddHandler(_ => OnHotbarUsed());
+        _events.OnHotbarUsage?.AddHandler(OnHotbarUsed);
         _events.OnRunScript?.AddHandler(OnRunScript);
 
         if (_events.Party is { } partyEvents)
@@ -187,6 +346,12 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
                     {
                         _confirmedDeadIds.Remove(id);
                         _cachedIncapBonus.Remove(id);
+                        _raiseLockout.Clear(id);
+                        if (_raiseLockoutMirror.Remove(id))
+                        {
+                            PublishRaiseLockoutSnapshotLocked();
+                            SyncMembersRaiseLockoutLocked(Now);
+                        }
                     }
                 }
                 return Task.CompletedTask;
@@ -200,6 +365,7 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
                     {
                         _confirmedDeadIds.Clear();
                         _cachedIncapBonus.Clear();
+                        ResetRaiseLockoutLocked();
                     }
                 }
                 return Task.CompletedTask;
@@ -214,6 +380,7 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
         }
 
         Log($"Started v{typeof(Dh5Plugin).Assembly.GetName().Version}; DH 5 Beta (VoK.Sdk 5.3.0.0).");
+        _saveTimer = new Timer(_ => FlushPendingSave(), null, Timeout.Infinite, Timeout.Infinite);
         _timer = new Timer(_ => _ = TriggerTickAsync(), null, 0, 120);
     }
 
@@ -248,10 +415,75 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
         return Task.CompletedTask;
     }
 
-    private Task OnHotbarUsed()
+    private Task OnHotbarUsed(IHotbarSlot? slot)
     {
-        if (!_disposed && _pluginEnabledFlag) RecordSelfCast(Now);
+        if (_disposed || !_pluginEnabledFlag)
+            return Task.CompletedTask;
+
+        double now = Now;
+        RecordSelfCast(now);
+
+        if (slot is not null)
+        {
+            try
+            {
+                int bar1 = (int)slot.Bar + 1;
+                int slot1 = (int)slot.Slot + 1;
+                uint refDid = (slot.ItemIid == 0 && slot.ShortcutType != WeaponSetShortcutType)
+                    ? slot.ReferenceDid
+                    : 0u;
+                ResolvedActionMetadata? meta = refDid > 0 ? ResolveActionMetadata(refDid) : null;
+                double cd = ResolveLocalCooldownForHotbarPress(bar1, slot1, refDid, meta);
+                if (cd > 0.0)
+                {
+                    lock (_gate)
+                    {
+                        if (!_disposed)
+                        {
+                            _cooldownTracker.RecordLocalUse(bar1, slot1, refDid, cd, now);
+                            if (meta is { ResolvedActionDid: > 0 } && meta.ResolvedActionDid != refDid)
+                                _cooldownTracker.RecordLocalUse(0, 0, meta.ResolvedActionDid, cd, now);
+                            PublishQuickCastReadinessLocked(now);
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                LogErrorRateLimited("hotbar-usage-cd", ex);
+            }
+        }
+
         return Task.CompletedTask;
+    }
+
+    private double ResolveLocalCooldownForHotbarPress(int bar1, int slot1, uint refDid, ResolvedActionMetadata? meta)
+    {
+        Settings snap = ReadSettingsSnapshot();
+        double overrideCd = FindMatchingEntryCooldownOverride(snap.QuickHealPriority, bar1, slot1, refDid);
+        if (overrideCd <= 0.0)
+            overrideCd = FindMatchingEntryCooldownOverride(snap.QuickRaisePriority, bar1, slot1, refDid);
+        if (overrideCd > 0.0)
+            return overrideCd;
+        return meta?.BaseCooldownSeconds ?? 0.0;
+    }
+
+    private static double FindMatchingEntryCooldownOverride(QuickCastEntry[]? entries, int bar1, int slot1, uint refDid)
+    {
+        if (entries is null || entries.Length == 0)
+            return 0.0;
+
+        for (int i = 0; i < entries.Length; i++)
+        {
+            var e = entries[i];
+            if (e is null || e.CooldownSeconds <= 0.0) continue;
+            if ((e.IsHotbar && e.Hotbar == bar1 && e.Slot == slot1)
+                || (refDid > 0 && e.ActionDid == refDid))
+            {
+                return e.CooldownSeconds;
+            }
+        }
+        return 0.0;
     }
 
     private Task OnRunScript(ScriptEventArgs args)
@@ -279,7 +511,7 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
         string trimmed = (rest ?? "").Trim();
         if (string.IsNullOrEmpty(trimmed) || trimmed.Equals("help", StringComparison.OrdinalIgnoreCase))
         {
-            PrintChat("Commands: /hh on|off | party | focus | hp <5-95> | deathhp <hp|off> | banner | raid | theme <eberron|cannith|feywild> | heal | target | mute <name|clear> | score | reset | status");
+            PrintChat("Commands: /hh on|off | party | focus | hp <5-95> | deathhp <hp|off> | range <0-150|off> | banner | raid | theme <eberron|cannith|feywild> | heal | target | mute <name|clear> | score | reset | status");
             return Task.CompletedTask;
         }
 
@@ -335,7 +567,7 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
             case "deathhp":
                 if (string.IsNullOrEmpty(arg))
                 {
-                    int curDeathHp = GetSettings().FallbackDeathHp;
+                    int curDeathHp = ReadSettingsSnapshot().FallbackDeathHp;
                     string curDesc = curDeathHp == 0 ? "OFF (0)" : $"{curDeathHp} HP";
                     PrintChat($"Fallback death HP (out of entity range): {curDesc}. Usage: /hh deathhp <-5000..0|off>");
                 }
@@ -354,11 +586,42 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
                 }
                 break;
 
+            case "range":
+                if (string.IsNullOrEmpty(arg))
+                {
+                    double curRange = ReadSettingsSnapshot().MaxCastRangeMeters;
+                    string rangeDesc = curRange <= 0.0
+                        ? "OFF (0m)"
+                        : string.Create(CultureInfo.InvariantCulture, $"{curRange:0.#}m");
+                    PrintChat($"Max cast range filter: {rangeDesc}. Usage: /hh range <0-150|off>");
+                }
+                else if (arg.Equals("off", StringComparison.OrdinalIgnoreCase))
+                {
+                    var s = GetSettings();
+                    s.MaxCastRangeMeters = 0.0;
+                    SaveSettings(s);
+                    PrintChat("Max cast range filter set to OFF (0m).");
+                }
+                else if (SettingsInput.TryDoubleRange(arg, 0.0, Settings.MaxCastRangeLimitMeters, out double parsedRange))
+                {
+                    var s = GetSettings();
+                    s.MaxCastRangeMeters = Math.Round(parsedRange, 1);
+                    SaveSettings(s);
+                    PrintChat(s.MaxCastRangeMeters <= 0.0
+                        ? "Max cast range filter set to OFF (0m)."
+                        : string.Create(CultureInfo.InvariantCulture, $"Max cast range filter set to {s.MaxCastRangeMeters:0.#}m."));
+                }
+                else
+                {
+                    PrintChat("Usage: /hh range <0-150|off> (e.g. /hh range 30 or /hh range off)");
+                }
+                break;
+
             case "banner":
             case "hud":
             {
                 ToggleBannerHud();
-                var s = GetSettings();
+                var s = ReadSettingsSnapshot();
                 PrintChat($"Center alert banner: {(s.HudEnabled ? "ON" : "OFF")}.");
                 break;
             }
@@ -375,7 +638,7 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
             case "theme":
                 if (string.IsNullOrEmpty(arg))
                 {
-                    var cur = UiThemePalette.For(GetSettings().Theme);
+                    var cur = UiThemePalette.For(ReadSettingsSnapshot().Theme);
                     PrintChat($"Active theme: {cur.DisplayName} ({cur.Key}). Options: eberron, cannith, feywild");
                 }
                 else if (UiThemePalette.TryParse(arg, out UiTheme parsedTheme))
@@ -447,7 +710,7 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
             case "heal":
             case "cast":
             {
-                bool castOk = QuickCastCriticalNow(out string summary);
+                bool castOk = QuickCastCriticalNowInternal(out string summary, emitFailureChat: false);
                 PrintChat(castOk ? summary : $"Quick-Cast skipped: {summary}");
                 break;
             }
@@ -466,13 +729,17 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
 
             case "status":
             {
-                var s = GetSettings();
+                var s = ReadSettingsSnapshot();
                 var muted = GetMutedPlayerNames();
                 string mutedPart = muted.Count > 0 ? $" | Muted: {string.Join(", ", muted)}" : "";
                 string deathHpPart = s.FallbackDeathHp == 0
                     ? "OFF"
                     : s.FallbackDeathHp.ToString(CultureInfo.InvariantCulture);
-                PrintChat($"Plugin={(s.PluginEnabled ? "ON" : "OFF")} | Mode={s.Mode} | HP<={s.HpThresholdPercent}% | DeathHP={deathHpPart} | Theme={UiThemePalette.For(s.Theme).Key} | Banner={(s.HudEnabled ? "ON" : "OFF")} | RaidHUD={(s.RaidHudEnabled ? "ON" : "OFF")} | {GetRaidKeymapSummary()}{mutedPart}");
+                string rangePart = s.MaxCastRangeMeters <= 0.0
+                    ? "OFF"
+                    : string.Create(CultureInfo.InvariantCulture, $"{s.MaxCastRangeMeters:0.#}m");
+                string scanPart = string.Create(CultureInfo.InvariantCulture, $"{LastScanDurationMs:0.0}ms ({LastScanMemberCount})");
+                PrintChat($"Plugin={(s.PluginEnabled ? "ON" : "OFF")} | Mode={s.Mode} | HP<={s.HpThresholdPercent}% | DeathHP={deathHpPart} | Range={rangePart} | Scan={scanPart} | Theme={UiThemePalette.For(s.Theme).Key} | Banner={(s.HudEnabled ? "ON" : "OFF")} | RaidHUD={(s.RaidHudEnabled ? "ON" : "OFF")} | {GetRaidKeymapSummary()}{mutedPart}");
                 break;
             }
 
@@ -492,7 +759,10 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
         {
             _data.Print($"<RGB=#E2B75B>[Healer's Helper]</RGB> {message}", StandardChatChannel);
         }
-        catch { }
+        catch (Exception ex)
+        {
+            LogErrorRateLimited("chat-print", ex);
+        }
     }
 
     private void RecordSelfCast(double now) =>
@@ -516,16 +786,24 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
                 _streakTracker.Reset();
                 _reflexTracker.Reset();
                 _restoreTracker.Reset();
+                ResetRaiseLockoutLocked();
+                _cooldownTracker.Reset();
+                Volatile.Write(ref _quickCastReadiness, QuickCastReadinessSnapshot.Empty);
+                _actionMetaCache.Clear();
+                ResetCharacterSessionAbilityState();
                 _hotkeys.Reset();
                 _partyConnected.Clear();
                 _mutedIds.Clear();
                 _mutedNames.Clear();
+                PublishMuteSnapshotLocked();
                 _confirmedDeadIds.Clear();
                 _cachedIncapBonus.Clear();
                 _nextAutoAllowedAt = 0;
                 _character = null;
                 _inTown = false;
                 _pendingRestoreTargetId = 0;
+                _loggedFirstPartyScan = false;
+                _lastLoggedPartyCount = -1;
                 Volatile.Write(ref _characterIdBits, 0L);
                 ClearSelfCast();
                 _prevSelfSp = null;
@@ -533,30 +811,112 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
                 _lastAutoTargetPlayerId = 0;
                 _lastSoundGen = 0;
             }
+            return Task.Run(ResetToSharedProfileAfterLogout);
         }
         return Task.CompletedTask;
+    }
+
+    private void ResetToSharedProfileAfterLogout()
+    {
+        FlushPendingSave();
+        Settings? shared = LoadSharedSettingsOffThread();
+        lock (_gate)
+        {
+            if (_disposed) return;
+            if (!_character.HasValue || _character.Value == 0 || _character.Value == ulong.MaxValue)
+            {
+                if (shared is not null)
+                    ApplySharedSettingsAfterLogoutLocked(shared);
+                else
+                    Volatile.Write(ref _activeCharacterKey, null);
+                EvaluateLocked(Now);
+            }
+        }
+    }
+
+    private Settings? LoadSharedSettingsOffThread()
+    {
+        lock (_diskLock)
+        {
+            try
+            {
+                return _store.Load();
+            }
+            catch (Exception ex)
+            {
+                LogErrorRateLimited("settings-load-shared", ex);
+                return null;
+            }
+        }
+    }
+
+    private void ApplySharedSettingsAfterLogoutLocked(Settings shared)
+    {
+        shared.Validate();
+        Volatile.Write(ref _activeCharacterKey, null);
+        _settings = shared;
+        Volatile.Write(ref _publishedSettings, shared);
+        _pluginEnabledFlag = shared.PluginEnabled;
+        Interlocked.Increment(ref _settingsRevision);
+        PublishQuickCastReadinessLocked(Now);
     }
 
     private void CommitSettingsLocked(Settings updated)
     {
         updated.Validate();
         _settings = updated;
+        Volatile.Write(ref _publishedSettings, updated);
         _pluginEnabledFlag = updated.PluginEnabled;
         Interlocked.Increment(ref _settingsRevision);
+        PublishQuickCastReadinessLocked(Now);
+        ScheduleDebouncedSave(updated, Volatile.Read(ref _activeCharacterKey));
+    }
+
+    private void ScheduleDebouncedSave(Settings snapshot, string? characterKey)
+    {
+        Volatile.Write(ref _pendingSave, new PendingSave(snapshot, characterKey));
+        if (_disposed)
+            return;
+
         try
         {
-            _store.Save(updated);
+            _saveTimer.Change(SaveDebounceMs, Timeout.Infinite);
         }
-        catch (Exception e)
+        catch (ObjectDisposedException)
         {
-            Log("Failed to persist settings: " + e.Message);
+            // Shutdown race; Dispose() flushes synchronously.
+        }
+        catch (Exception ex)
+        {
+            LogErrorRateLimited("save-timer", ex);
         }
     }
 
-    public Settings GetSettings()
+    internal void FlushPendingSave()
     {
-        lock (_gate) return _settings.Copy();
+        lock (_diskLock)
+        {
+            PendingSave? pending = Interlocked.Exchange(ref _pendingSave, null);
+            if (pending is null)
+                return;
+
+            try
+            {
+                if (!string.IsNullOrEmpty(pending.CharacterKey))
+                    _store.SaveForCharacter(pending.CharacterKey, pending.Settings);
+                else
+                    _store.Save(pending.Settings);
+            }
+            catch (Exception ex)
+            {
+                LogErrorRateLimited("settings-save", ex);
+            }
+        }
     }
+
+    internal Settings ReadSettingsSnapshot() => Volatile.Read(ref _publishedSettings);
+
+    public Settings GetSettings() => ReadSettingsSnapshot().Copy();
 
     public void SaveSettings(Settings settings)
     {
@@ -565,9 +925,14 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
             if (_disposed) return;
             var copy = settings.Copy();
             copy.CopyLiveStatsFrom(_settings);
+            double prevMaxRange = _settings.MaxCastRangeMeters;
             bool turnedOff = _settings.PluginEnabled && !copy.PluginEnabled;
             bool pausedMode = copy.Mode == TrackingMode.Off;
             CommitSettingsLocked(copy);
+            if (Math.Abs(copy.MaxCastRangeMeters - prevMaxRange) > 0.0001 && _members.Length > 0)
+            {
+                RecomputeMembersRangeLocked(copy.MaxCastRangeMeters);
+            }
             if (turnedOff)
             {
                 ResetTransientOnDisableLocked();
@@ -588,6 +953,32 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
             }
             EvaluateLocked(Now);
         }
+    }
+
+    private void RecomputeMembersRangeLocked(double maxCastRangeMeters)
+    {
+        var current = _members;
+        if (current.Length == 0)
+            return;
+
+        WatchedMemberSnapshot[]? updated = null;
+        for (int i = 0; i < current.Length; i++)
+        {
+            var m = current[i];
+            bool outOfRange = m.PartySlotIndex == 0 || !double.IsFinite(maxCastRangeMeters) || maxCastRangeMeters <= 0.0
+                ? false
+                : m.DistanceMeters is double dist
+                    ? dist > maxCastRangeMeters
+                    : !_inRangeEntityIds.Contains(m.Id);
+            if (m.IsOutOfRange != outOfRange)
+            {
+                updated ??= (WatchedMemberSnapshot[])current.Clone();
+                updated[i] = m with { IsOutOfRange = outOfRange };
+            }
+        }
+
+        if (updated is not null)
+            Volatile.Write(ref _members, updated);
     }
 
     public void SavePosition(double x, double y)
@@ -644,10 +1035,7 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
 
     public WatchedMemberSnapshot[] GetMembers() => Volatile.Read(ref _members);
 
-    public void Report(string message)
-    {
-        lock (_gate) Log(message);
-    }
+    public void Report(string message) => Log(message);
 
     public void TogglePluginEnabled()
     {
@@ -695,10 +1083,7 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
         EvaluateLocked(now);
     }
 
-    public string GetChatScorecard()
-    {
-        lock (_gate) return HealerStats.FormatChatScorecard(_settings);
-    }
+    public string GetChatScorecard() => HealerStats.FormatChatScorecard(ReadSettingsSnapshot());
 
     public bool CopyChatScorecard()
     {
@@ -794,7 +1179,10 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
 
     public bool IsPlayerMuted(ulong id, string? name)
     {
-        lock (_gate) return IsPlayerMutedLocked(id, name);
+        MuteSnapshot snap = Volatile.Read(ref _muteSnapshot);
+        if (id != 0 && snap.Ids.Contains(id)) return true;
+        if (!string.IsNullOrWhiteSpace(name) && snap.Names.Contains(name.Trim())) return true;
+        return false;
     }
 
     public bool ToggleMutePlayer(ulong id, string? name)
@@ -807,6 +1195,7 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
             {
                 if (id != 0) _mutedIds.Remove(id);
                 if (!string.IsNullOrEmpty(cleanName)) _mutedNames.Remove(cleanName);
+                PublishMuteSnapshotLocked();
                 if (_settings.PluginEnabled)
                     _state.SetNotice($"UNMUTED: {(string.IsNullOrEmpty(cleanName) ? $"ID {id}" : cleanName)}", "Alerts resumed for this player", 1.8, Now);
                 EvaluateLocked(Now);
@@ -815,6 +1204,7 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
 
             if (id != 0) _mutedIds.Add(id);
             if (!string.IsNullOrEmpty(cleanName)) _mutedNames.Add(cleanName);
+            PublishMuteSnapshotLocked();
             if (_settings.PluginEnabled)
                 _state.SetNotice($"MUTED: {(string.IsNullOrEmpty(cleanName) ? $"ID {id}" : cleanName)}", "Session alerts suppressed (Pale Master / ignore)", 1.8, Now);
             EvaluateLocked(Now);
@@ -829,39 +1219,1214 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
             if (_disposed) return;
             _mutedIds.Clear();
             _mutedNames.Clear();
+            PublishMuteSnapshotLocked();
             if (_settings.PluginEnabled)
                 _state.SetNotice("MUTES CLEARED", "All party members unmuted for this session", 1.8, Now);
             EvaluateLocked(Now);
         }
     }
 
-    public IReadOnlyCollection<string> GetMutedPlayerNames()
+    public IReadOnlyCollection<string> GetMutedPlayerNames() =>
+        Volatile.Read(ref _muteSnapshot).DisplayNames;
+
+    private void PublishMuteSnapshotLocked()
     {
-        lock (_gate)
+        if (_mutedNames.Count == 0 && _mutedIds.Count == 0)
         {
-            if (_mutedNames.Count == 0 && _mutedIds.Count == 0)
-                return Array.Empty<string>();
-            var list = new List<string>(_mutedNames);
-            foreach (ulong id in _mutedIds)
-            {
-                var found = _members.FirstOrDefault(m => m.Id == id);
-                if (found is not null && !string.IsNullOrWhiteSpace(found.Name) && !_mutedNames.Contains(found.Name))
-                    list.Add(found.Name);
-            }
-            return list;
+            Volatile.Write(ref _muteSnapshot, MuteSnapshot.Empty);
+            return;
+        }
+
+        var display = new List<string>(_mutedNames);
+        foreach (ulong id in _mutedIds)
+        {
+            var found = _members.FirstOrDefault(m => m.Id == id);
+            if (found is not null && !string.IsNullOrWhiteSpace(found.Name) && !_mutedNames.Contains(found.Name))
+                display.Add(found.Name);
+        }
+
+        var snapshot = new MuteSnapshot(
+            _mutedIds.ToFrozenSet(),
+            _mutedNames.ToFrozenSet(StringComparer.OrdinalIgnoreCase),
+            display.ToArray());
+        Volatile.Write(ref _muteSnapshot, snapshot);
+    }
+
+    internal bool IsRaiseLockedOut(ulong targetId)
+    {
+        if (targetId == 0 || targetId == ulong.MaxValue)
+            return false;
+
+        var snap = Volatile.Read(ref _raiseLockoutUntil);
+        return snap.TryGetValue(targetId, out double until) && Now < until;
+    }
+
+    internal double GetRaiseLockoutRemainingSeconds(ulong targetId)
+    {
+        if (targetId == 0 || targetId == ulong.MaxValue)
+            return 0.0;
+
+        var snap = Volatile.Read(ref _raiseLockoutUntil);
+        if (snap.TryGetValue(targetId, out double until))
+        {
+            double rem = until - Now;
+            return rem > 0.0 ? rem : 0.0;
+        }
+        return 0.0;
+    }
+
+    private void RecordRaiseAttemptLocked(ulong targetId, double now)
+    {
+        bool lockedOut = _raiseLockout.RecordAttempt(targetId, now);
+        if (lockedOut)
+        {
+            double remaining = _raiseLockout.GetLockoutRemainingSeconds(targetId, now);
+            _raiseLockoutMirror[targetId] = now + remaining;
+            PublishRaiseLockoutSnapshotLocked();
+            SyncMembersRaiseLockoutLocked(now);
         }
     }
 
-    public string GetRaidKeymapSummary()
+    private void PruneRaiseLockoutLocked(WatchedMemberSnapshot[] members, double now)
     {
-        if (_data.Keymap is null)
-            return TargetPolicy.EvaluateRaidKeymapReadiness(null).Summary;
+        _raiseLockout.PruneAndClearRevived(members, now);
+        if (_raiseLockoutMirror.Count == 0)
+            return;
 
-        return TargetPolicy.EvaluateRaidKeymapReadiness(action =>
+        List<ulong>? expired = null;
+        foreach (ulong id in _raiseLockoutMirror.Keys)
         {
-            try { return _data.Keymap.GetHotkey(action) is not null; }
-            catch { return false; }
-        }).Summary;
+            if (!_raiseLockout.IsLockedOut(id, now))
+            {
+                expired ??= new List<ulong>();
+                expired.Add(id);
+            }
+        }
+
+        if (expired is not null)
+        {
+            for (int i = 0; i < expired.Count; i++)
+                _raiseLockoutMirror.Remove(expired[i]);
+            PublishRaiseLockoutSnapshotLocked();
+        }
+    }
+
+    private void ResetRaiseLockoutLocked()
+    {
+        _raiseLockout.Reset();
+        if (_raiseLockoutMirror.Count > 0)
+        {
+            _raiseLockoutMirror.Clear();
+            PublishRaiseLockoutSnapshotLocked();
+            SyncMembersRaiseLockoutLocked(Now);
+        }
+    }
+
+    private void SyncMembersRaiseLockoutLocked(double now)
+    {
+        var current = _members;
+        if (current.Length == 0)
+            return;
+
+        WatchedMemberSnapshot[]? updated = null;
+        for (int i = 0; i < current.Length; i++)
+        {
+            var m = current[i];
+            bool locked = m.IsTrulyDead && _raiseLockout.IsLockedOut(m.Id, now);
+            if (m.IsRaiseLockedOut != locked)
+            {
+                updated ??= (WatchedMemberSnapshot[])current.Clone();
+                updated[i] = m with { IsRaiseLockedOut = locked };
+            }
+        }
+
+        if (updated is not null)
+            Volatile.Write(ref _members, updated);
+    }
+
+    private void SyncRaiseLockoutArrayInPlace(WatchedMemberSnapshot[] members, double now)
+    {
+        for (int i = 0; i < members.Length; i++)
+        {
+            var m = members[i];
+            bool locked = m.IsTrulyDead && _raiseLockout.IsLockedOut(m.Id, now);
+            if (m.IsRaiseLockedOut != locked)
+                members[i] = m with { IsRaiseLockedOut = locked };
+        }
+    }
+
+    private void PublishRaiseLockoutSnapshotLocked()
+    {
+        Volatile.Write(
+            ref _raiseLockoutUntil,
+            _raiseLockoutMirror.Count == 0
+                ? FrozenDictionary<ulong, double>.Empty
+                : _raiseLockoutMirror.ToFrozenDictionary());
+    }
+
+    public string GetRaidKeymapSummary() => Volatile.Read(ref _raidKeymapSummary);
+
+    private void RefreshRaidKeymapSummary()
+    {
+        string summary;
+        try
+        {
+            if (_data.Keymap is null)
+            {
+                summary = TargetPolicy.EvaluateRaidKeymapReadiness(null).Summary;
+            }
+            else
+            {
+                summary = TargetPolicy.EvaluateRaidKeymapReadiness(action =>
+                {
+                    try { return _data.Keymap.GetHotkey(action) is not null; }
+                    catch (Exception ex)
+                    {
+                        LogErrorRateLimited("keymap-hotkey", ex);
+                        return false;
+                    }
+                }).Summary;
+            }
+        }
+        catch (Exception ex)
+        {
+            LogErrorRateLimited("keymap-summary", ex);
+            summary = TargetPolicy.EvaluateRaidKeymapReadiness(null).Summary;
+        }
+
+        Volatile.Write(ref _raidKeymapSummary, summary);
+        _lastKeymapRefreshAt = Now;
+    }
+
+    internal KnownSpellEntry[] ScanKnownSpells()
+    {
+        var distinctDids = new HashSet<uint>();
+        try
+        {
+            var spellbooks = _data.GetSpellbooks();
+            if (spellbooks is not null)
+            {
+                foreach (var book in spellbooks)
+                {
+                    if (book is null) continue;
+                    if (book.PreparedSpells is not null)
+                    {
+                        foreach (uint did in book.PreparedSpells)
+                            if (did != 0) distinctDids.Add(did);
+                    }
+                    if (book.KnownSpells is not null)
+                    {
+                        foreach (uint did in book.KnownSpells)
+                            if (did != 0) distinctDids.Add(did);
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            LogErrorRateLimited("scan-spellbooks", ex);
+            return Array.Empty<KnownSpellEntry>();
+        }
+
+        var results = new List<KnownSpellEntry>(distinctDids.Count);
+        foreach (uint did in distinctDids)
+        {
+            string name = ResolveWeenieSpellName(did);
+            results.Add(new KnownSpellEntry(did, name));
+        }
+
+        results.Sort((a, b) =>
+        {
+            int cmp = StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name);
+            return cmp != 0 ? cmp : a.Did.CompareTo(b.Did);
+        });
+        return results.ToArray();
+    }
+
+    private string ResolveWeenieSpellName(uint did)
+    {
+        ResolvedActionMetadata meta = ResolveActionMetadata(did);
+        if (!string.IsNullOrWhiteSpace(meta.Name))
+            return meta.Name;
+        return string.Create(CultureInfo.InvariantCulture, $"Spell 0x{did:X}");
+    }
+
+    internal ResolvedActionMetadata ResolveActionMetadata(uint did)
+    {
+        if (did == 0)
+        {
+            return new ResolvedActionMetadata(0, 0, "", Array.Empty<uint>(), null, 0.0, 0, false, false, false);
+        }
+
+        if (_actionMetaCache.TryGetValue(did, out var cached))
+            return cached;
+
+        if (_actionMetaCache.Count >= MaxMetadataCacheEntries)
+            _actionMetaCache.Clear();
+
+        string resolvedName = "";
+        uint resolvedActionDid = 0;
+        var timerIds = new List<uint>(3);
+        uint? requiredNonZeroPropId = null;
+        double baseCooldownSeconds = 0.0;
+        int spCost = 0;
+        bool isActive = false;
+        bool isToggle = false;
+        bool isHarmful = false;
+        bool hop0PropsLoaded = false;
+        bool hadError = false;
+
+        try
+        {
+            uint currentDid = did;
+            Span<uint> visited = stackalloc uint[5];
+            int visitedCount = 0;
+            bool followedUsageAction = false;
+            bool followedSpellMaster = false;
+
+            for (int hop = 0; hop < 4 && currentDid != 0; hop++)
+            {
+                bool alreadySeen = false;
+                for (int v = 0; v < visitedCount; v++)
+                {
+                    if (visited[v] == currentDid)
+                    {
+                        alreadySeen = true;
+                        break;
+                    }
+                }
+                if (alreadySeen)
+                    break;
+                visited[visitedCount++] = currentDid;
+
+                IPropertyCollection? props = _data.GetWeenieProperties(currentDid);
+                if (props is null)
+                    break;
+                if (hop == 0)
+                    hop0PropsLoaded = true;
+
+                if (string.IsNullOrEmpty(resolvedName) && TryExtractWeenieName(props, currentDid) is { Length: > 0 } extractedName)
+                    resolvedName = extractedName;
+
+                int hopSpCost = TryReadPositiveIntWeenieProp(props, SpellSpCostOverridePropertyId)
+                    ?? TryReadPositiveIntWeenieProp(props, ActionSpCostPropertyId)
+                    ?? 0;
+                if (spCost == 0 && hopSpCost > 0)
+                    spCost = hopSpCost;
+
+                bool hopActive = TryReadBoolWeenieProp(props, ActionIsActivePropertyId) == true;
+                bool hopToggle = TryReadBoolWeenieProp(props, ActionIsTogglePropertyId) == true;
+                bool hopHarmful = TryReadBoolWeenieProp(props, ActionIsHarmfulPropertyId) == true;
+                if (hopActive) isActive = true;
+                if (hopToggle) isToggle = true;
+                if (hopHarmful) isHarmful = true;
+
+                double hopCd = 0.0;
+                hopCd = Math.Max(hopCd, TryReadCooldownDurationWeenieProp(props, ActionCooldownDuration1PropertyId));
+                hopCd = Math.Max(hopCd, TryReadCooldownDurationWeenieProp(props, ActionCooldownDuration2PropertyId));
+                hopCd = Math.Max(hopCd, TryReadCooldownDurationWeenieProp(props, ActionCooldownDuration3PropertyId));
+                if (hopCd > baseCooldownSeconds)
+                    baseCooldownSeconds = hopCd;
+
+                bool hopHasTimers = false;
+                uint? t1 = ReadPropertyIdRef(props, ActionCooldownTimer1PropertyId);
+                uint? t2 = ReadPropertyIdRef(props, ActionCooldownTimer2PropertyId);
+                uint? t3 = ReadPropertyIdRef(props, ActionCooldownTimer3PropertyId);
+                if (t1 is > 0 && !timerIds.Contains(t1.Value)) { timerIds.Add(t1.Value); hopHasTimers = true; }
+                if (t2 is > 0 && !timerIds.Contains(t2.Value)) { timerIds.Add(t2.Value); hopHasTimers = true; }
+                if (t3 is > 0 && !timerIds.Contains(t3.Value)) { timerIds.Add(t3.Value); hopHasTimers = true; }
+
+                uint? reqProp = ReadPropertyIdRef(props, FeatActivationCounterNamePropertyId)
+                    ?? ReadPropertyIdRef(props, ActionRequiredNonZeroPropId);
+                if (!requiredNonZeroPropId.HasValue && reqProp is > 0)
+                    requiredNonZeroPropId = reqProp.Value;
+
+                if (!followedSpellMaster && (followedUsageAction || hopActive || hopHasTimers || hopCd > 0.0 || hopSpCost > 0 || reqProp is > 0))
+                    resolvedActionDid = currentDid;
+
+                uint nextUsageDid = ReadPropertyIdRef(props, UsageActionDidPropertyId) ?? 0u;
+                if (nextUsageDid != 0 && nextUsageDid != currentDid)
+                {
+                    currentDid = nextUsageDid;
+                    followedUsageAction = true;
+                    continue;
+                }
+
+                uint nextSpellMaster = ReadPropertyIdRef(props, SpellMasterPropertyId) ?? 0u;
+                if (nextSpellMaster != 0 && nextSpellMaster != currentDid)
+                {
+                    if (resolvedActionDid == 0)
+                        resolvedActionDid = currentDid;
+                    followedSpellMaster = true;
+                    currentDid = nextSpellMaster;
+                    continue;
+                }
+
+                uint nextDid = ReadPropertyIdRef(props, EnhancementCellFeatPropertyId)
+                    ?? ReadFirstFeatDidFromArray(props, EnhancementCellFeatArrayPropertyId)
+                    ?? ReadPropertyIdRef(props, FeatPropertyId)
+                    ?? 0u;
+                if (nextDid == 0 || nextDid == currentDid)
+                    break;
+                currentDid = nextDid;
+            }
+        }
+        catch (Exception ex)
+        {
+            hadError = true;
+            LogErrorRateLimited("weenie-meta", ex);
+        }
+
+        var meta = new ResolvedActionMetadata(
+            did,
+            resolvedActionDid != 0 ? resolvedActionDid : did,
+            resolvedName,
+            timerIds.Count == 0 ? Array.Empty<uint>() : timerIds.ToArray(),
+            requiredNonZeroPropId,
+            baseCooldownSeconds,
+            spCost,
+            isActive,
+            isToggle,
+            isHarmful);
+
+        if (hop0PropsLoaded && !hadError && (!string.IsNullOrEmpty(resolvedName) || _data.PropertyMaster is not null))
+            _actionMetaCache[did] = meta;
+        return meta;
+    }
+
+    private void ResetCharacterSessionAbilityState()
+    {
+        Interlocked.Increment(ref _sessionEpoch);
+        Volatile.Write(ref _scannedBuildAbilities, Array.Empty<BuildAbilityEntry>());
+        Volatile.Write(ref _buildScanStatus, DefaultBuildScanStatus);
+        Volatile.Write(ref _hotbarDidMap, FrozenDictionary<(int Bar1, int Slot1), uint>.Empty);
+        _lastHotbarMapRefreshAt = double.NegativeInfinity;
+    }
+
+    private ResolvedActionMetadata? ResolveMetadataForEntry(QuickCastEntry? entry)
+    {
+        if (entry is null || !entry.IsConfigured)
+            return null;
+
+        uint lookupDid = entry.ActionDid;
+        if (lookupDid == 0 && entry.IsHotbar)
+        {
+            var map = Volatile.Read(ref _hotbarDidMap);
+            map.TryGetValue((entry.Hotbar, entry.Slot), out lookupDid);
+        }
+
+        return lookupDid > 0 ? ResolveActionMetadata(lookupDid) : null;
+    }
+
+    private void RefreshHotbarDidMap()
+    {
+        int startEpoch = Volatile.Read(ref _sessionEpoch);
+        try
+        {
+            var slots = _data.GetHotbarMap();
+            if (Volatile.Read(ref _sessionEpoch) != startEpoch)
+                return;
+
+            if (slots is null)
+            {
+                Volatile.Write(ref _hotbarDidMap, FrozenDictionary<(int Bar1, int Slot1), uint>.Empty);
+                _lastHotbarMapRefreshAt = Now;
+                return;
+            }
+
+            var map = new Dictionary<(int Bar1, int Slot1), uint>(64);
+            foreach (var slot in slots)
+            {
+                if (slot is null || slot.Bar >= 20 || slot.Slot >= 10)
+                    continue;
+                if (slot.ItemIid == 0 && slot.ShortcutType != WeaponSetShortcutType && slot.ReferenceDid > 0)
+                {
+                    map[((int)slot.Bar + 1, (int)slot.Slot + 1)] = slot.ReferenceDid;
+                }
+            }
+
+            if (Volatile.Read(ref _sessionEpoch) == startEpoch)
+            {
+                Volatile.Write(
+                    ref _hotbarDidMap,
+                    map.Count == 0 ? FrozenDictionary<(int Bar1, int Slot1), uint>.Empty : map.ToFrozenDictionary());
+                _lastHotbarMapRefreshAt = Now;
+            }
+        }
+        catch (Exception ex)
+        {
+            LogErrorRateLimited("hotbar-map", ex);
+            if (Volatile.Read(ref _sessionEpoch) == startEpoch)
+                _lastHotbarMapRefreshAt = Now;
+        }
+    }
+
+    private void PublishQuickCastReadinessLocked(double now)
+    {
+        QuickCastEntry[] healEntries = _settings.QuickHealPriority ?? Array.Empty<QuickCastEntry>();
+        QuickCastEntry[] raiseEntries = _settings.QuickRaisePriority ?? Array.Empty<QuickCastEntry>();
+        int? selfSp = _prevSelfSp;
+
+        QuickCastReadiness[] healReadiness = healEntries.Length == 0
+            ? Array.Empty<QuickCastReadiness>()
+            : new QuickCastReadiness[healEntries.Length];
+        for (int i = 0; i < healEntries.Length; i++)
+        {
+            var entry = healEntries[i];
+            healReadiness[i] = _cooldownTracker.Evaluate(entry, ResolveMetadataForEntry(entry), selfSp, now);
+        }
+
+        QuickCastReadiness[] raiseReadiness = raiseEntries.Length == 0
+            ? Array.Empty<QuickCastReadiness>()
+            : new QuickCastReadiness[raiseEntries.Length];
+        for (int i = 0; i < raiseEntries.Length; i++)
+        {
+            var entry = raiseEntries[i];
+            raiseReadiness[i] = _cooldownTracker.Evaluate(entry, ResolveMetadataForEntry(entry), selfSp, now);
+        }
+
+        QuickCastReadiness legacyHeal = EvaluateLegacyQuickCastReadinessLocked(isRaise: false, selfSp, now);
+        QuickCastReadiness legacyRaise = EvaluateLegacyQuickCastReadinessLocked(isRaise: true, selfSp, now);
+
+        Volatile.Write(
+            ref _quickCastReadiness,
+            new QuickCastReadinessSnapshot(healReadiness, raiseReadiness, legacyHeal, legacyRaise, now));
+    }
+
+    private QuickCastReadiness EvaluateLegacyQuickCastReadinessLocked(bool isRaise, int? selfSp, double now)
+    {
+        int bar = isRaise ? _settings.QuickRaiseHotbar : _settings.QuickHealHotbar;
+        int slot = isRaise ? _settings.QuickRaiseSlot : _settings.QuickHealSlot;
+        int spellDid = isRaise ? _settings.QuickRaiseSpellDid : _settings.QuickHealSpellDid;
+
+        QuickCastEntry? legacy = bar is >= 1 and <= 20 && slot is >= 1 and <= 10
+            ? new QuickCastEntry(bar, slot, 0, "", 0.0, true)
+            : (bar == 0 && spellDid > 0 ? new QuickCastEntry(0, 0, (uint)spellDid, "", 0.0, true) : null);
+
+        if (legacy is null)
+            return new QuickCastReadiness(QuickCastReadinessState.Unconfigured);
+
+        return _cooldownTracker.Evaluate(legacy, ResolveMetadataForEntry(legacy), selfSp, now);
+    }
+
+    private static uint? ReadPropertyIdRef(IPropertyCollection props, uint propId)
+    {
+        try
+        {
+            uint? val = props.GetPropertyIdProperty(propId)?.UInt32Value
+                ?? props.GetUInt32PropertyValue(propId);
+            if (val is > 0)
+                return val;
+
+            IProperty? raw = props.GetProperty(propId);
+            if (raw is IUInt32Property u32 && u32.UInt32Value is > 0)
+                return u32.UInt32Value;
+            if (raw is IInt32Property i32 && i32.Int32Value is > 0)
+                return unchecked((uint)i32.Int32Value.Value);
+            return raw?.Value switch
+            {
+                uint u when u > 0 => u,
+                int iv when iv > 0 => unchecked((uint)iv),
+                _ => null
+            };
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static uint? ReadFirstFeatDidFromArray(IPropertyCollection props, uint arrayPropId)
+    {
+        try
+        {
+            IArrayProperty? arr = props.GetArrayProperty(arrayPropId);
+            if (arr?.Properties is null)
+                return null;
+
+            foreach (var item in arr.Properties)
+            {
+                if (item is null) continue;
+                uint? extracted = ExtractDidFromProperty(item);
+                if (extracted is > 0)
+                    return extracted;
+            }
+        }
+        catch
+        {
+            // Ignore malformed array entries.
+        }
+        return null;
+    }
+
+    private static uint? ExtractDidFromProperty(IProperty prop)
+    {
+        if (prop is IUInt32Property u32 && u32.UInt32Value is > 0)
+            return u32.UInt32Value;
+        if (prop is IInt32Property i32 && i32.Int32Value is > 0)
+            return unchecked((uint)i32.Int32Value.Value);
+        if (prop is IArrayProperty nested)
+        {
+            uint? direct = ReadPropertyIdRef(nested, EnhancementCellFeatPropertyId)
+                ?? ReadPropertyIdRef(nested, FeatPropertyId)
+                ?? ReadPropertyIdRef(nested, UsageActionDidPropertyId);
+            if (direct is > 0)
+                return direct;
+            if (nested.Properties is not null)
+            {
+                foreach (var child in nested.Properties)
+                {
+                    if (child is null) continue;
+                    uint? childDid = ExtractDidFromProperty(child);
+                    if (childDid is > 0)
+                        return childDid;
+                }
+            }
+        }
+
+        return prop.Value switch
+        {
+            uint u when u > 0 => u,
+            int iv when iv > 0 => unchecked((uint)iv),
+            _ => null
+        };
+    }
+
+    private static int? TryReadPositiveIntWeenieProp(IPropertyCollection props, uint propId)
+    {
+        try
+        {
+            int? i32 = props.GetInt32PropertyValue(propId);
+            if (i32 is > 0 and <= 100_000)
+                return i32;
+            uint? u32 = props.GetUInt32PropertyValue(propId);
+            if (u32 is > 0 and <= 100_000)
+                return (int)u32.Value;
+            float? f = props.GetFloatPropertyValue(propId);
+            if (f is > 0f and <= 100_000f && float.IsFinite(f.Value))
+                return (int)Math.Round(f.Value);
+            double? d = props.GetDoublePropertyValue(propId);
+            if (d is > 0.0 and <= 100_000.0 && double.IsFinite(d.Value))
+                return (int)Math.Round(d.Value);
+
+            IProperty? raw = props.GetProperty(propId);
+            return raw?.Value switch
+            {
+                int v when v is > 0 and <= 100_000 => v,
+                uint uv when uv is > 0 and <= 100_000 => (int)uv,
+                float fv when float.IsFinite(fv) && fv is > 0f and <= 100_000f => (int)Math.Round(fv),
+                double dv when double.IsFinite(dv) && dv is > 0.0 and <= 100_000.0 => (int)Math.Round(dv),
+                _ => null
+            };
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static bool? TryReadBoolWeenieProp(IPropertyCollection props, uint propId)
+    {
+        try
+        {
+            IProperty? raw = props.GetProperty(propId);
+            if (raw is not null)
+            {
+                if (raw.Value is bool bv) return bv;
+                if (raw is IByteProperty bp) return bp.ByteValue != 0;
+                if (raw is IInt32Property i32 && i32.Int32Value.HasValue) return i32.Int32Value.Value != 0;
+                if (raw is IUInt32Property u32 && u32.UInt32Value.HasValue) return u32.UInt32Value.Value != 0;
+                if (raw.Value is int iv) return iv != 0;
+                if (raw.Value is uint uv) return uv != 0;
+                if (raw.Value is byte btv) return btv != 0;
+            }
+
+            byte? bt = props.GetBytePropertyValue(propId);
+            if (bt.HasValue)
+                return bt.Value != 0;
+            int? i32v = props.GetInt32PropertyValue(propId);
+            if (i32v.HasValue)
+                return i32v.Value != 0;
+            uint? u32v = props.GetUInt32PropertyValue(propId);
+            if (u32v.HasValue)
+                return u32v.Value != 0;
+            return null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static double TryReadCooldownDurationWeenieProp(IPropertyCollection props, uint propId)
+    {
+        try
+        {
+            double? d = props.GetDoublePropertyValue(propId);
+            if (d.HasValue && double.IsFinite(d.Value) && d.Value is > 0.0 and <= 600.0)
+                return d.Value;
+            float? f = props.GetFloatPropertyValue(propId);
+            if (f.HasValue && float.IsFinite(f.Value) && f.Value is > 0f and <= 600f)
+                return f.Value;
+            int? i32 = props.GetInt32PropertyValue(propId);
+            if (i32.HasValue && i32.Value is > 0 and <= 600)
+                return i32.Value;
+
+            IProperty? raw = props.GetProperty(propId);
+            return raw?.Value switch
+            {
+                double dv when double.IsFinite(dv) && dv is > 0.0 and <= 600.0 => dv,
+                float fv when float.IsFinite(fv) && fv is > 0f and <= 600f => fv,
+                int iv when iv is > 0 and <= 600 => iv,
+                uint uv when uv is > 0 and <= 600 => uv,
+                _ => 0.0
+            };
+        }
+        catch
+        {
+            return 0.0;
+        }
+    }
+
+    private string? TryExtractWeenieName(IPropertyCollection props, uint weenieId)
+    {
+        if (!string.IsNullOrWhiteSpace(props.Name))
+            return props.Name.Trim();
+
+        if (props.GetStringInfoProperty(ActionNameStringInfoPropertyId) is { } actionSip)
+        {
+            string? actionText = ExtractStringInfoText(actionSip, weenieId, props);
+            if (!string.IsNullOrEmpty(actionText))
+                return actionText;
+        }
+
+        if (props.Properties is null)
+            return null;
+
+        string? fallbackString = null;
+        foreach (var prop in props.Properties)
+        {
+            if (prop is null) continue;
+            string? text = prop switch
+            {
+                IStringInfoProperty sip => ExtractStringInfoText(sip, weenieId, props),
+                IStringProperty sp when !string.IsNullOrWhiteSpace(sp.StringValue) => sp.StringValue.Trim(),
+                _ => null
+            };
+            if (string.IsNullOrEmpty(text))
+                continue;
+
+            string? pName = prop.PropertyName;
+            if (string.Equals(pName, "Name", StringComparison.OrdinalIgnoreCase))
+                return text;
+            if (fallbackString is null && pName is not null && pName.Contains("Name", StringComparison.OrdinalIgnoreCase))
+                fallbackString = text;
+        }
+
+        return fallbackString;
+    }
+
+    private string? ExtractStringInfoText(IStringInfoProperty sip, uint weenieId, IPropertyCollection props)
+    {
+        if (!string.IsNullOrWhiteSpace(sip.Text))
+            return sip.Text.Trim();
+
+        try
+        {
+            if (_data.PropertyMaster is { } pm)
+            {
+                string? rendered = sip.GetText(pm, weenieId, props);
+                if (!string.IsNullOrWhiteSpace(rendered))
+                    return rendered.Trim();
+            }
+        }
+        catch
+        {
+            // Fall through if string table resolution is unavailable.
+        }
+
+        return null;
+    }
+
+    internal void TriggerBuildAbilityScan()
+    {
+        if (_disposed)
+            return;
+
+        if (Interlocked.CompareExchange(ref _buildScanRunning, 1, 0) != 0)
+            return;
+
+        int startEpoch = Volatile.Read(ref _sessionEpoch);
+        Volatile.Write(ref _buildScanStatus, "Scanning hotbars, spellbooks, enhancements, destinies & feats...");
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                BuildAbilityEntry[] entries = await ScanBuildAbilitiesAsync().ConfigureAwait(false);
+                if (!_disposed && Volatile.Read(ref _sessionEpoch) == startEpoch)
+                {
+                    Volatile.Write(ref _scannedBuildAbilities, entries);
+                    Volatile.Write(
+                        ref _buildScanStatus,
+                        entries.Length == 0
+                            ? "No castable abilities found (log in to a character first)."
+                            : string.Create(CultureInfo.InvariantCulture,
+                                $"Scanned {entries.Length} abilities (Hotbars, Spellbooks, Trees & Feats)."));
+                }
+            }
+            catch (Exception ex)
+            {
+                LogErrorRateLimited("build-ability-scan", ex);
+                if (!_disposed && Volatile.Read(ref _sessionEpoch) == startEpoch)
+                    Volatile.Write(ref _buildScanStatus, "Ability scan failed (see healers-helper.log).");
+            }
+            finally
+            {
+                Volatile.Write(ref _buildScanRunning, 0);
+            }
+        });
+    }
+
+    internal async Task<BuildAbilityEntry[]> ScanBuildAbilitiesAsync()
+    {
+        int startEpoch = Volatile.Read(ref _sessionEpoch);
+        var results = new List<BuildAbilityEntry>(128);
+        var seenHotbarSlots = new HashSet<(int Bar1, int Slot1)>();
+        var seenDirectActionDids = new HashSet<uint>();
+
+        // 1. Hotbar Map (preserves exact Bar/Slot for Metamagics, scrolls & clickies)
+        try
+        {
+            var hotbarSlots = _data.GetHotbarMap();
+            if (hotbarSlots is not null)
+            {
+                var didMap = new Dictionary<(int Bar1, int Slot1), uint>(64);
+                foreach (var slot in hotbarSlots)
+                {
+                    if (slot is null || slot.Bar >= 20 || slot.Slot >= 10)
+                        continue;
+
+                    int bar1 = (int)slot.Bar + 1;
+                    int slot1 = (int)slot.Slot + 1;
+                    if (!seenHotbarSlots.Add((bar1, slot1)))
+                        continue;
+
+                    bool isWeaponSet = slot.ShortcutType == WeaponSetShortcutType && slot.ItemIid == 0;
+                    if (isWeaponSet)
+                        continue;
+
+                    uint refDid = (slot.ItemIid == 0 && slot.ShortcutType != WeaponSetShortcutType)
+                        ? slot.ReferenceDid
+                        : 0u;
+                    if (refDid == 0 && slot.ItemIid == 0)
+                        continue;
+
+                    if (refDid > 0)
+                        didMap[(bar1, slot1)] = refDid;
+
+                    ResolvedActionMetadata? meta = refDid > 0 ? ResolveActionMetadata(refDid) : null;
+                    string name = !string.IsNullOrWhiteSpace(meta?.Name)
+                        ? meta.Name
+                        : (slot.ItemIid != 0
+                            ? string.Create(CultureInfo.InvariantCulture, $"Hotbar Item (B{bar1}S{slot1})")
+                            : string.Create(CultureInfo.InvariantCulture, $"Hotbar Action 0x{refDid:X}"));
+                    string sourceLabel = string.Create(CultureInfo.InvariantCulture, $"Bar {bar1} Slot {slot1}");
+                    results.Add(BuildAbility(
+                        BuildAbilityCategory.Hotbar,
+                        name,
+                        sourceLabel,
+                        bar1,
+                        slot1,
+                        refDid,
+                        meta?.BaseCooldownSeconds ?? 0.0,
+                        meta?.SpCost ?? 0,
+                        meta?.IsHarmful ?? false,
+                        meta?.IsToggle ?? false));
+                }
+
+                if (Volatile.Read(ref _sessionEpoch) == startEpoch)
+                {
+                    Volatile.Write(
+                        ref _hotbarDidMap,
+                        didMap.Count == 0 ? FrozenDictionary<(int Bar1, int Slot1), uint>.Empty : didMap.ToFrozenDictionary());
+                    _lastHotbarMapRefreshAt = Now;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            LogErrorRateLimited("scan-hotbar-map", ex);
+        }
+
+        // 2. Spellbooks (PreparedSpells + KnownSpells; keep outer spell DID for InvokeAction)
+        try
+        {
+            var spellbooks = _data.GetSpellbooks();
+            if (spellbooks is not null)
+            {
+                var preparedSet = new HashSet<uint>();
+                var spellDids = new List<uint>();
+                var seenSpells = new HashSet<uint>();
+                foreach (var book in spellbooks)
+                {
+                    if (book is null) continue;
+                    if (book.PreparedSpells is not null)
+                    {
+                        foreach (uint did in book.PreparedSpells)
+                        {
+                            if (did != 0)
+                            {
+                                preparedSet.Add(did);
+                                if (seenSpells.Add(did))
+                                    spellDids.Add(did);
+                            }
+                        }
+                    }
+                    if (book.KnownSpells is not null)
+                    {
+                        foreach (uint did in book.KnownSpells)
+                        {
+                            if (did != 0 && seenSpells.Add(did))
+                                spellDids.Add(did);
+                        }
+                    }
+                }
+
+                for (int i = 0; i < spellDids.Count; i++)
+                {
+                    uint did = spellDids[i];
+                    if (!seenDirectActionDids.Add(did))
+                        continue;
+
+                    ResolvedActionMetadata meta = ResolveActionMetadata(did);
+                    string name = !string.IsNullOrWhiteSpace(meta.Name)
+                        ? meta.Name
+                        : string.Create(CultureInfo.InvariantCulture, $"Spell 0x{did:X}");
+                    string sourceLabel = preparedSet.Contains(did) ? "Prepared Spell" : "Known Spell";
+                    results.Add(BuildAbility(
+                        BuildAbilityCategory.Spell,
+                        name,
+                        sourceLabel,
+                        0,
+                        0,
+                        did,
+                        meta.BaseCooldownSeconds,
+                        meta.SpCost,
+                        meta.IsHarmful,
+                        meta.IsToggle));
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            LogErrorRateLimited("scan-build-spellbooks", ex);
+        }
+
+        // 3. Enhancements, Epic Destinies, and Reaper Trees (resolve EnhancementCell -> Feat -> Action DID)
+        ScanEnhancementTreeGroup(SafeGetTrees(() => _data.Enhancements), "Enhancement", results, seenDirectActionDids);
+        ScanEnhancementTreeGroup(SafeGetTrees(() => _data.DestinyTrees), "Epic Destiny", results, seenDirectActionDids);
+        ScanEnhancementTreeGroup(SafeGetTrees(() => _data.ReaperTrees), "Reaper Tree", results, seenDirectActionDids);
+
+        // 4. Character Build Active Usable Feats (ICharacter.Properties + live selfEntity.InstanceProperties)
+        try
+        {
+            ulong? charId = SafeGetCurrentCharacterId();
+            if (charId is > 0 and < ulong.MaxValue)
+            {
+                Task<ICharacter?> buildDataTask = SafeGetCharacterBuildDataAsync(charId.Value);
+                Task<IEntity?> selfEntityTask = SafeGetEntityAsync(charId.Value);
+                await Task.WhenAll(buildDataTask, selfEntityTask).ConfigureAwait(false);
+
+                var featDids = new HashSet<uint>();
+                if (buildDataTask.Result?.Properties is { } charProps)
+                    CollectFeatDidsFromProperties(charProps, featDids, depth: 0);
+                if (selfEntityTask.Result is { } selfEnt && !SafeIsDeleted(selfEnt) && selfEnt.InstanceProperties is { } instProps)
+                    CollectFeatDidsFromProperties(instProps, featDids, depth: 0);
+
+                foreach (uint featDid in featDids)
+                {
+                    ResolvedActionMetadata meta = ResolveActionMetadata(featDid);
+                    bool isUsableActive = meta.IsActive
+                        || meta.ResolvedActionDid != featDid
+                        || meta.BaseCooldownSeconds > 0.0
+                        || meta.CooldownTimerPropIds.Length > 0
+                        || meta.SpCost > 0;
+                    if (!isUsableActive || meta.ResolvedActionDid == 0)
+                        continue;
+                    if (!seenDirectActionDids.Add(meta.ResolvedActionDid))
+                        continue;
+
+                    string name = !string.IsNullOrWhiteSpace(meta.Name)
+                        ? meta.Name
+                        : string.Create(CultureInfo.InvariantCulture, $"Feat 0x{meta.ResolvedActionDid:X}");
+                    results.Add(BuildAbility(
+                        BuildAbilityCategory.Feat,
+                        name,
+                        "Active Feat",
+                        0,
+                        0,
+                        meta.ResolvedActionDid,
+                        meta.BaseCooldownSeconds,
+                        meta.SpCost,
+                        meta.IsHarmful,
+                        meta.IsToggle));
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            LogErrorRateLimited("scan-build-feats", ex);
+        }
+
+        results.Sort((a, b) =>
+        {
+            int catCmp = a.Category.CompareTo(b.Category);
+            if (catCmp != 0) return catCmp;
+            int nameCmp = StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name);
+            if (nameCmp != 0) return nameCmp;
+            int hbCmp = a.Hotbar.CompareTo(b.Hotbar);
+            if (hbCmp != 0) return hbCmp;
+            int slCmp = a.Slot.CompareTo(b.Slot);
+            return slCmp != 0 ? slCmp : a.ActionDid.CompareTo(b.ActionDid);
+        });
+
+        return results.ToArray();
+    }
+
+    private IReadOnlyCollection<IEnhancementTree>? SafeGetTrees(Func<IReadOnlyCollection<IEnhancementTree>?> getter)
+    {
+        try { return getter(); }
+        catch (Exception ex)
+        {
+            LogErrorRateLimited("scan-trees", ex);
+            return null;
+        }
+    }
+
+    private void ScanEnhancementTreeGroup(
+        IReadOnlyCollection<IEnhancementTree>? trees,
+        string fallbackTreeLabel,
+        List<BuildAbilityEntry> results,
+        HashSet<uint> seenDirectActionDids)
+    {
+        if (trees is null)
+            return;
+
+        foreach (var tree in trees)
+        {
+            if (tree?.SelectedEnhancements is null)
+                continue;
+
+            string treeLabel = !string.IsNullOrWhiteSpace(tree.Name) ? tree.Name.Trim() : fallbackTreeLabel;
+            foreach (uint enhDid in tree.SelectedEnhancements)
+            {
+                if (enhDid == 0) continue;
+
+                var candidateDids = new List<uint>(2) { enhDid };
+                CollectExtraEnhancementFeatDids(enhDid, candidateDids);
+
+                for (int i = 0; i < candidateDids.Count; i++)
+                {
+                    uint sourceDid = candidateDids[i];
+                    ResolvedActionMetadata meta = ResolveActionMetadata(sourceDid);
+                    bool isUsableActive = meta.IsActive
+                        || meta.ResolvedActionDid != sourceDid
+                        || meta.BaseCooldownSeconds > 0.0
+                        || meta.CooldownTimerPropIds.Length > 0
+                        || meta.SpCost > 0;
+                    if (!isUsableActive || meta.ResolvedActionDid == 0)
+                        continue;
+                    if (!seenDirectActionDids.Add(meta.ResolvedActionDid))
+                        continue;
+
+                    string name = !string.IsNullOrWhiteSpace(meta.Name)
+                        ? meta.Name
+                        : string.Create(CultureInfo.InvariantCulture, $"{treeLabel} 0x{meta.ResolvedActionDid:X}");
+                    results.Add(BuildAbility(
+                        BuildAbilityCategory.Enhancement,
+                        name,
+                        treeLabel,
+                        0,
+                        0,
+                        meta.ResolvedActionDid,
+                        meta.BaseCooldownSeconds,
+                        meta.SpCost,
+                        meta.IsHarmful,
+                        meta.IsToggle));
+                }
+            }
+        }
+    }
+
+    private void CollectExtraEnhancementFeatDids(uint enhDid, List<uint> target)
+    {
+        try
+        {
+            IPropertyCollection? props = _data.GetWeenieProperties(enhDid);
+            if (props is null) return;
+            IArrayProperty? arr = props.GetArrayProperty(EnhancementCellFeatArrayPropertyId);
+            if (arr?.Properties is null) return;
+
+            foreach (var item in arr.Properties)
+            {
+                if (item is null) continue;
+                uint? featDid = ExtractDidFromProperty(item);
+                if (featDid is > 0 && !target.Contains(featDid.Value))
+                    target.Add(featDid.Value);
+            }
+        }
+        catch
+        {
+            // Best-effort secondary feat array extraction.
+        }
+    }
+
+    private static void CollectFeatDidsFromProperties(IPropertyCollection props, HashSet<uint> target, int depth)
+    {
+        if (props?.Properties is null || depth > 4)
+            return;
+
+        foreach (var prop in props.Properties)
+        {
+            if (prop is null) continue;
+            uint pid = prop.PropertyId;
+
+            if (pid is GrantedFeatPropertyId or AdvancementFeatPropertyId or AdvancementGrsFeatTrainedPropertyId or FeatPropertyId)
+            {
+                uint? did = ExtractDidFromProperty(prop);
+                if (did is > 0)
+                    target.Add(did.Value);
+            }
+            else if (pid is GrantedFeatArrayPropertyId or AdvancementFeatArrayPropertyId or FeatList1PropertyId or FeatList2PropertyId)
+            {
+                if (prop is IArrayProperty arr)
+                {
+                    CollectAllDidsInFeatArray(arr, target, depth + 1);
+                }
+                else
+                {
+                    uint? did = ExtractDidFromProperty(prop);
+                    if (did is > 0)
+                        target.Add(did.Value);
+                }
+            }
+            else if (prop is IArrayProperty subArr && depth < 3)
+            {
+                CollectFeatDidsFromProperties(subArr, target, depth + 1);
+            }
+        }
+    }
+
+    private static void CollectAllDidsInFeatArray(IArrayProperty arr, HashSet<uint> target, int depth)
+    {
+        if (arr.Properties is null || depth > 5)
+            return;
+
+        foreach (var item in arr.Properties)
+        {
+            if (item is null) continue;
+            if (item is IArrayProperty nested)
+            {
+                uint? direct = ReadPropertyIdRef(nested, GrantedFeatPropertyId)
+                    ?? ReadPropertyIdRef(nested, AdvancementFeatPropertyId)
+                    ?? ReadPropertyIdRef(nested, AdvancementGrsFeatTrainedPropertyId)
+                    ?? ReadPropertyIdRef(nested, FeatPropertyId);
+                if (direct is > 0)
+                    target.Add(direct.Value);
+                else
+                    CollectAllDidsInFeatArray(nested, target, depth + 1);
+            }
+            else
+            {
+                uint? did = ExtractDidFromProperty(item);
+                if (did is > 0)
+                    target.Add(did.Value);
+            }
+        }
+    }
+
+    private static BuildAbilityEntry BuildAbility(
+        BuildAbilityCategory category,
+        string name,
+        string sourceLabel,
+        int hotbar,
+        int slot,
+        uint actionDid,
+        double baseCooldownSeconds,
+        int spCost,
+        bool isHarmful,
+        bool isToggle)
+    {
+        string cleanName = (name ?? "").Trim();
+        string cleanSource = (sourceLabel ?? "").Trim();
+        string hotbarPart = hotbar > 0
+            ? string.Create(CultureInfo.InvariantCulture, $" bar {hotbar} slot {slot} b{hotbar}s{slot}")
+            : "";
+        string didPart = actionDid > 0
+            ? string.Create(CultureInfo.InvariantCulture, $" 0x{actionDid:x}")
+            : "";
+        string searchText = string.Concat(cleanName, " ", cleanSource, hotbarPart, didPart).ToLowerInvariant();
+        return new BuildAbilityEntry(
+            category,
+            cleanName,
+            cleanSource,
+            hotbar,
+            slot,
+            actionDid,
+            baseCooldownSeconds,
+            spCost,
+            isHarmful,
+            isToggle,
+            searchText);
+    }
+
+    internal static BuildAbilityEntry[] FilterBuildAbilities(
+        BuildAbilityEntry[]? all,
+        string? query,
+        int categoryFilter,
+        bool nonHarmfulOnly)
+    {
+        if (all is null || all.Length == 0)
+            return Array.Empty<BuildAbilityEntry>();
+
+        string trimmed = (query ?? "").Trim().ToLowerInvariant();
+        string[]? tokens = string.IsNullOrEmpty(trimmed)
+            ? null
+            : trimmed.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+
+        var filtered = new List<BuildAbilityEntry>(Math.Min(all.Length, 128));
+        for (int i = 0; i < all.Length; i++)
+        {
+            var item = all[i];
+            if (nonHarmfulOnly && item.IsHarmful)
+                continue;
+
+            if (categoryFilter > 0)
+            {
+                BuildAbilityCategory required = (BuildAbilityCategory)(categoryFilter - 1);
+                if (item.Category != required)
+                    continue;
+            }
+
+            if (tokens is not null)
+            {
+                bool allMatched = true;
+                for (int t = 0; t < tokens.Length; t++)
+                {
+                    if (!item.SearchText.Contains(tokens[t], StringComparison.Ordinal))
+                    {
+                        allMatched = false;
+                        break;
+                    }
+                }
+                if (!allMatched)
+                    continue;
+            }
+
+            filtered.Add(item);
+        }
+
+        return filtered.ToArray();
     }
 
     public bool FocusCurrentTarget()
@@ -923,7 +2488,7 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
         }
     }
 
-    // Targetless DH 5 InvokeHotbar Quick-Heal (living/INCAP) or Quick-Raise (DEAD)
+    // Targetless DH 5 InvokeHotbar / InvokeAction Quick-Heal (living/INCAP) or Quick-Raise (DEAD)
     // without dropping the healer's current Boss or Tank hard target!
     public bool QuickCastOnMember(WatchedMemberSnapshot member, out string summary)
     {
@@ -933,6 +2498,8 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
             return false;
         }
 
+        string? skipChat = null;
+        bool ok;
         lock (_gate)
         {
             if (_disposed)
@@ -941,12 +2508,23 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
                 return false;
             }
 
-            return QuickCastOnMemberLocked(member, Now, out summary);
+            ok = QuickCastOnMemberLocked(member, Now, out summary, out skipChat);
         }
+
+        if (!string.IsNullOrEmpty(skipChat))
+            PrintChat(skipChat);
+        return ok;
     }
 
-    public bool QuickCastCriticalNow(out string summary)
+    public bool QuickCastCriticalNow(out string summary) =>
+        QuickCastCriticalNowInternal(out summary, emitFailureChat: true);
+
+    private bool QuickCastCriticalNowInternal(out string summary, bool emitFailureChat)
     {
+        string? skippedInfoChat = null;
+        string? failureChat = null;
+        bool ok;
+
         lock (_gate)
         {
             if (_disposed || !_settings.PluginEnabled)
@@ -955,57 +2533,189 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
                 return false;
             }
 
-            WatchedMemberSnapshot? target = ResolveHighestPriorityMemberLocked(Now);
-            if (target is null)
+            double now = Now;
+            WatchedMemberSnapshot? target = ResolveHighestPriorityMemberLocked(now, out List<string>? skippedReasons);
+            if (skippedReasons is { Count: > 0 })
             {
-                summary = "No watched connected ally";
-                _state.SetNotice("NO QUICK-CAST TARGET", summary, 1.8, Now);
-                EvaluateLocked(Now);
-                return false;
+                skippedInfoChat = "Skipped non-actionable allies: " + string.Join("; ", skippedReasons);
             }
 
-            return QuickCastOnMemberLocked(target, Now, out summary);
+            if (target is null)
+            {
+                summary = skippedReasons is { Count: > 0 }
+                    ? string.Join("; ", skippedReasons)
+                    : "No watched connected ally";
+                _lastTargetStatus = summary;
+                _state.SetNotice("NO QUICK-CAST TARGET", summary, 1.8, now);
+                EvaluateLocked(now);
+                if (emitFailureChat)
+                    failureChat = $"Quick-Cast skipped: {summary}";
+                ok = false;
+            }
+            else
+            {
+                ok = QuickCastOnMemberLocked(target, now, out summary, out string? castSkipChat);
+                if (emitFailureChat && !string.IsNullOrEmpty(castSkipChat))
+                    failureChat = castSkipChat;
+            }
         }
+
+        if (!string.IsNullOrEmpty(skippedInfoChat))
+            PrintChat(skippedInfoChat);
+        if (!string.IsNullOrEmpty(failureChat) && !string.Equals(failureChat, skippedInfoChat, StringComparison.Ordinal))
+            PrintChat(failureChat);
+
+        return ok;
     }
 
-    private bool QuickCastOnMemberLocked(WatchedMemberSnapshot member, double now, out string summary)
+    private string? DescribeSkipReasonLocked(WatchedMemberSnapshot member, double now)
     {
-        bool isRaise = member.IsTrulyDead;
-        int bar = isRaise ? _settings.QuickRaiseHotbar : _settings.QuickHealHotbar;
-        int slot = isRaise ? _settings.QuickRaiseSlot : _settings.QuickHealSlot;
-        string kind = isRaise ? "Quick-Raise" : "Quick-Heal";
+        if (!member.Connected)
+            return $"{member.Name} (disconnected)";
 
-        if (bar is < 1 or > 20 || slot is < 1 or > 10)
+        if (member.IsOutOfRange)
         {
-            summary = $"{kind} hotbar not configured (set in Targeting & Quick-Cast)";
+            string rangeText = member.DistanceMeters.HasValue
+                ? string.Create(CultureInfo.InvariantCulture, $"{member.DistanceMeters.Value:0.#}m > {_settings.MaxCastRangeMeters:0.#}m")
+                : string.Create(CultureInfo.InvariantCulture, $"> {_settings.MaxCastRangeMeters:0.#}m");
+            return $"{member.Name} (out of range {rangeText})";
+        }
+
+        if (member.IsTrulyDead && member.IsRaiseWarded)
+            return $"{member.Name} (resurrect warded)";
+
+        if (!member.IsTrulyDead && member.IsHealBlocked)
+            return member.IsUndeadForm
+                ? $"{member.Name} (undead / positive heal blocked)"
+                : $"{member.Name} (positive heal blocked)";
+
+        if (member.IsTrulyDead && _raiseLockout.IsLockedOut(member.Id, now))
+        {
+            double rem = _raiseLockout.GetLockoutRemainingSeconds(member.Id, now);
+            return string.Create(CultureInfo.InvariantCulture, $"{member.Name} (raise lockout {rem:0.0}s)");
+        }
+
+        return null;
+    }
+
+    private bool QuickCastOnMemberLocked(WatchedMemberSnapshot member, double now, out string summary, out string? skipChat)
+    {
+        skipChat = null;
+
+        if (DescribeSkipReasonLocked(member, now) is { } skipReason)
+        {
+            summary = skipReason;
+            _lastTargetStatus = $"Skipped: {skipReason}";
+            skipChat = $"Quick-Cast skipped: {skipReason}";
             return false;
         }
 
-        bool ok = false;
-        try
+        bool isRaise = member.IsTrulyDead;
+        string kind = isRaise ? "Quick-Raise" : "Quick-Heal";
+        QuickCastEntry[] chain = _settings.GetEffectiveQuickCastChain(isRaise);
+        if (chain.Length == 0)
         {
-            ok = _data.InvokeHotbar((uint)(bar - 1), (uint)(slot - 1), member.Id);
-        }
-        catch (Exception ex)
-        {
-            Log($"{kind} InvokeHotbar failed: {ex.Message}");
+            QuickCastEntry[] configuredList = isRaise ? _settings.QuickRaisePriority : _settings.QuickHealPriority;
+            summary = configuredList.Length > 0
+                ? $"{kind} rotation has no enabled entries (enable one in Targeting & Quick-Cast)"
+                : $"{kind} not configured (set Priority Rotation, Hotbar, or Spell DID in Targeting & Quick-Cast)";
+            return false;
         }
 
-        if (ok)
+        var unavailableReasons = new List<string>(chain.Length);
+        var hotbarMap = Volatile.Read(ref _hotbarDidMap);
+
+        for (int i = 0; i < chain.Length; i++)
         {
+            QuickCastEntry entry = chain[i];
+            if (entry is null || !entry.IsConfigured || !entry.Enabled)
+                continue;
+
+            ResolvedActionMetadata? meta = ResolveMetadataForEntry(entry);
+            QuickCastReadiness readiness = _cooldownTracker.Evaluate(entry, meta, _prevSelfSp, now);
+            string label = entry.FormatLabel();
+
+            if (!readiness.IsReady)
+            {
+                unavailableReasons.Add($"{label} ({readiness.FormatBadge()})");
+                continue;
+            }
+
+            bool ok = false;
+            if (entry.IsHotbar)
+            {
+                try
+                {
+                    ok = _data.InvokeHotbar((uint)(entry.Hotbar - 1), (uint)(entry.Slot - 1), member.Id);
+                }
+                catch (Exception ex)
+                {
+                    LogErrorRateLimited("invoke-hotbar", ex);
+                }
+            }
+            else if (entry.IsDirectAction)
+            {
+                try
+                {
+                    _data.InvokeAction(entry.ActionDid, member.Id);
+                    ok = true;
+                }
+                catch (Exception ex)
+                {
+                    LogErrorRateLimited("invoke-action", ex);
+                }
+            }
+
+            if (!ok)
+            {
+                unavailableReasons.Add($"{label} (declined)");
+                continue;
+            }
+
             RecordSelfCast(now);
-            summary = $"{kind} (Bar {bar} Slot {slot}) -> {member.Name} [targetless]";
+            if (isRaise)
+                RecordRaiseAttemptLocked(member.Id, now);
+
+            double cdToRecord = entry.CooldownSeconds > 0.0
+                ? entry.CooldownSeconds
+                : (meta?.BaseCooldownSeconds ?? 0.0);
+            uint entryDid = entry.ActionDid > 0
+                ? entry.ActionDid
+                : (entry.IsHotbar && hotbarMap.TryGetValue((entry.Hotbar, entry.Slot), out uint mappedDid) ? mappedDid : 0u);
+            if (cdToRecord > 0.0)
+            {
+                _cooldownTracker.RecordLocalUse(
+                    entry.IsHotbar ? entry.Hotbar : 0,
+                    entry.IsHotbar ? entry.Slot : 0,
+                    entryDid,
+                    cdToRecord,
+                    now);
+                if (meta is { ResolvedActionDid: > 0 } && meta.ResolvedActionDid != entryDid)
+                    _cooldownTracker.RecordLocalUse(0, 0, meta.ResolvedActionDid, cdToRecord, now);
+            }
+
+            PublishQuickCastReadinessLocked(now);
+
+            string rankPrefix = chain.Length > 1 ? $"#{i + 1} " : "";
+            summary = $"{kind} ({rankPrefix}{label}) -> {member.Name} [targetless]";
             _lastTargetStatus = summary;
             if (_settings.PluginEnabled)
             {
-                _state.SetNotice($"{kind.ToUpperInvariant()}: {member.Name}", $"Bar {bar} Slot {slot} • Targetless cast", 1.5, now);
+                _state.SetNotice($"{kind.ToUpperInvariant()}: {member.Name}", $"{rankPrefix}{label} • Targetless cast", 1.5, now);
                 EvaluateLocked(now);
             }
             return true;
         }
 
-        summary = $"{kind} (Bar {bar} Slot {slot}) -> {member.Name} declined by client";
+        string detail = unavailableReasons.Count > 0 ? string.Join(", ", unavailableReasons) : "no ready skill";
+        summary = $"{kind} unavailable: {detail}";
         _lastTargetStatus = summary;
+        skipChat = $"Quick-Cast skipped: {summary}";
+        if (_settings.PluginEnabled)
+        {
+            _state.SetNotice($"{kind.ToUpperInvariant()} UNAVAILABLE", detail, 1.5, now);
+            EvaluateLocked(now);
+        }
         return false;
     }
 
@@ -1040,16 +2750,19 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
             double now = Now;
             Settings settingsSnapshot;
             ulong restoreIdToCheck;
+            ulong? prevCharId;
             string? deferredClipboard = null;
+            string? deferredChat = null;
             lock (_gate)
             {
                 if (_disposed) return;
                 RefreshGameWindowAndPidLocked();
-                DrainHotkeysLocked(now, ref deferredClipboard);
-                PollForegroundHotkeysLocked(now, ref deferredClipboard);
+                DrainHotkeysLocked(now, ref deferredClipboard, ref deferredChat);
+                PollForegroundHotkeysLocked(now, ref deferredClipboard, ref deferredChat);
                 CheckReflexSelfCastLocked();
-                settingsSnapshot = _settings.Copy();
+                settingsSnapshot = _settings;
                 restoreIdToCheck = _pendingRestoreTargetId;
+                prevCharId = _character;
             }
 
             if (!string.IsNullOrEmpty(deferredClipboard))
@@ -1057,15 +2770,77 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
                 _ = TryCopyTextToClipboard(deferredClipboard);
             }
 
+            if (!string.IsNullOrEmpty(deferredChat))
+            {
+                PrintChat(deferredChat);
+            }
+
+            if (now - _lastKeymapRefreshAt >= KeymapRefreshIntervalSeconds)
+            {
+                RefreshRaidKeymapSummary();
+            }
+
+            if (now - _lastHotbarMapRefreshAt >= HotbarMapRefreshIntervalSeconds)
+            {
+                RefreshHotbarDidMap();
+            }
+
             // Await all frame-marshaled DH 5 SDK calls strictly OUTSIDE lock(_gate)!
             WorldSnapshot world = await CollectWorldSnapshotAsync(settingsSnapshot, restoreIdToCheck).ConfigureAwait(false);
+
+            // Per-character profile loading strictly OUTSIDE lock(_gate)!
+            bool hasValidCharId = world.CharacterId is > 0 and < ulong.MaxValue;
+            string? targetCharKey = hasValidCharId
+                ? SettingsStore.BuildCharacterKey(world.ServerName, world.SelfName)
+                : null;
+            string? activeCharKey = Volatile.Read(ref _activeCharacterKey);
+            Settings? loadedCharSettings = null;
+            Settings? loadedSharedSettings = null;
+            bool clearActiveCharKey = false;
+
+            if (activeCharKey is not null
+                && (!hasValidCharId || (world.CharacterId != prevCharId && targetCharKey is null)))
+            {
+                FlushPendingSave();
+                loadedSharedSettings = LoadSharedSettingsOffThread();
+                clearActiveCharKey = true;
+            }
+            else if (hasValidCharId && targetCharKey is not null && !string.Equals(targetCharKey, activeCharKey, StringComparison.Ordinal))
+            {
+                FlushPendingSave();
+                lock (_diskLock)
+                {
+                    try
+                    {
+                        loadedCharSettings = _store.LoadForCharacter(targetCharKey);
+                    }
+                    catch (Exception ex)
+                    {
+                        LogErrorRateLimited("settings-load-char", ex);
+                    }
+                }
+            }
 
             lock (_gate)
             {
                 if (_disposed) return;
-                ApplyWorldSnapshotLocked(world, Now);
+                if (clearActiveCharKey)
+                {
+                    if (loadedSharedSettings is not null)
+                        ApplySharedSettingsAfterLogoutLocked(loadedSharedSettings);
+                    else
+                        Volatile.Write(ref _activeCharacterKey, null);
+                }
+                else if (loadedCharSettings is not null && targetCharKey is not null)
+                {
+                    ApplyLoadedCharacterProfileLocked(targetCharKey, loadedCharSettings);
+                }
+
+                double applyNow = Now;
+                ApplyWorldSnapshotLocked(world, applyNow);
+                RecordScanTelemetryLocked(world, applyNow);
                 CheckReflexSelfCastLocked();
-                EvaluateLocked(Now);
+                EvaluateLocked(applyNow);
             }
         }
         catch (Exception e)
@@ -1087,72 +2862,221 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
                     _lastTargetStatus,
                     _settings.PluginEnabled,
                     _settings.PeopleSaved));
-                if (Now - _lastErrorLog > 15)
-                {
-                    Log("DH 5 SDK scan failed: " + e.Message);
-                    _lastErrorLog = Now;
-                }
             }
+            LogErrorRateLimited("sdk-scan", e);
+        }
+    }
+
+    private void ApplyLoadedCharacterProfileLocked(string characterKey, Settings loaded)
+    {
+        loaded.Validate();
+        Volatile.Write(ref _activeCharacterKey, characterKey);
+        _settings = loaded;
+        Volatile.Write(ref _publishedSettings, loaded);
+        _pluginEnabledFlag = loaded.PluginEnabled;
+        Interlocked.Increment(ref _settingsRevision);
+        PublishQuickCastReadinessLocked(Now);
+        Log($"Loaded per-character profile '{characterKey}'.");
+    }
+
+    private void RecordScanTelemetryLocked(WorldSnapshot world, double now)
+    {
+        int memberCount = world.Observations.Length;
+        double scanMs = world.ScanDurationMs;
+
+        if (memberCount > 1 && !_loggedFirstPartyScan)
+        {
+            _loggedFirstPartyScan = true;
+            _lastLoggedPartyCount = memberCount;
+            Log(string.Create(CultureInfo.InvariantCulture,
+                $"World scan telemetry (first party scan): {memberCount} member(s) in {scanMs:0.0} ms (2-wave batched)"));
+        }
+        else if (memberCount != _lastLoggedPartyCount && (_lastLoggedPartyCount >= 0 || memberCount > 0))
+        {
+            _lastLoggedPartyCount = memberCount;
+            Log(string.Create(CultureInfo.InvariantCulture,
+                $"World scan telemetry (party count changed): {memberCount} member(s) in {scanMs:0.0} ms"));
+        }
+        else if (scanMs > SlowScanThresholdMs && (now - _lastSlowScanLogAt) >= SlowScanLogCooldownSeconds)
+        {
+            _lastSlowScanLogAt = now;
+            Log(string.Create(CultureInfo.InvariantCulture,
+                $"Slow world scan: {memberCount} member(s) took {scanMs:0.0} ms"));
         }
     }
 
     private async Task<WorldSnapshot> CollectWorldSnapshotAsync(Settings settings, ulong restoreTargetId)
     {
-        ulong? charId = _data.GetCurrentCharacterId();
+        long scanStartTicks = Stopwatch.GetTimestamp();
+        ulong? charId = SafeGetCurrentCharacterId();
+        string? serverName = SafeGetServerName();
+        IReadOnlyList<IPartyMember>? party = SafeGetPartyMembers();
         var inRange = new HashSet<ulong>();
 
         if (!charId.HasValue || charId.Value == 0 || charId.Value == ulong.MaxValue)
         {
-            return new WorldSnapshot(null, false, Array.Empty<MemberScanObservation>(), null, false, false, inRange);
+            double emptyMs = (Stopwatch.GetTimestamp() - scanStartTicks) * 1000.0 / Stopwatch.Frequency;
+            Volatile.Write(ref _lastScanDurationMsBits, BitConverter.DoubleToInt64Bits(emptyMs));
+            Volatile.Write(ref _lastScanMemberCount, 0);
+            return new WorldSnapshot(
+                null, serverName, null, false, Array.Empty<MemberScanObservation>(),
+                null, false, false, inRange, emptyMs,
+                0.0, false, null, null);
         }
-
-        bool inTown = false;
-        try
-        {
-            inTown = (await _data.InTownAsync().ConfigureAwait(false)) == true;
-        }
-        catch { }
 
         ulong selfId = charId.Value;
-        var list = new List<MemberScanObservation>(12);
-        var seen = new HashSet<ulong>();
+        var partyEntries = new List<(IPartyMember Member, int Slot)>(12);
+        var seenPartyIds = new HashSet<ulong> { selfId };
+        bool focusMatchedByParty = settings.FocusedPlayerId == selfId;
 
-        IEntity? selfEntity = null;
-        try { selfEntity = await _data.GetCurrentCharacterAsync().ConfigureAwait(false); }
-        catch { }
+        if (party is not null)
+        {
+            int slot = 0;
+            foreach (var m in party)
+            {
+                if (m is null || m.Id == 0 || m.Id == ulong.MaxValue || !seenPartyIds.Add(m.Id))
+                    continue;
+                slot++;
+                partyEntries.Add((m, slot));
+                if ((settings.FocusedPlayerId > 0 && m.Id == settings.FocusedPlayerId)
+                    || (!string.IsNullOrWhiteSpace(settings.FocusedPlayerName)
+                        && string.Equals(m.Name, settings.FocusedPlayerName, StringComparison.OrdinalIgnoreCase)))
+                {
+                    focusMatchedByParty = true;
+                }
+            }
+        }
+
+        ulong externalFocusId = settings.Mode == TrackingMode.SinglePlayer
+            && !focusMatchedByParty
+            && settings.FocusedPlayerId > 0
+            && settings.FocusedPlayerId != ulong.MaxValue
+            && EntityExtensions.IsPlayer(settings.FocusedPlayerId)
+            ? settings.FocusedPlayerId
+            : 0UL;
+
+        // Wave 1: start InTownAsync() and all GetEntityAsync(...) calls concurrently BEFORE awaiting!
+        Task<bool> inTownTask = SafeInTownAsync();
+        var entityTasks = new Dictionary<ulong, Task<IEntity?>>(partyEntries.Count + 3);
+        entityTasks[selfId] = SafeGetEntityAsync(selfId);
+
+        for (int i = 0; i < partyEntries.Count; i++)
+        {
+            ulong memberId = partyEntries[i].Member.Id;
+            if (!entityTasks.ContainsKey(memberId))
+                entityTasks[memberId] = SafeGetEntityAsync(memberId);
+        }
+
+        if (restoreTargetId > 0 && restoreTargetId < ulong.MaxValue && !entityTasks.ContainsKey(restoreTargetId))
+            entityTasks[restoreTargetId] = SafeGetEntityAsync(restoreTargetId);
+
+        if (externalFocusId > 0 && !entityTasks.ContainsKey(externalFocusId))
+            entityTasks[externalFocusId] = SafeGetEntityAsync(externalFocusId);
+
+        var wave1Tasks = new List<Task>(1 + entityTasks.Count) { inTownTask };
+        foreach (var t in entityTasks.Values)
+            wave1Tasks.Add(t);
+
+        await Task.WhenAll(wave1Tasks).ConfigureAwait(false);
+
+        bool inTown = inTownTask.Result;
+        IEntity? selfEntity = entityTasks[selfId].Result;
         if (selfEntity is null)
         {
-            try { selfEntity = await _data.GetEntityAsync(selfId).ConfigureAwait(false); }
-            catch { }
+            selfEntity = await SafeGetCurrentCharacterAsync().ConfigureAwait(false);
         }
 
-        string? charName = null;
-        if (string.IsNullOrWhiteSpace(selfEntity?.Name))
+        // Wave 2: gather all distinct non-null !IsDeleted entities and hydrate all 7 properties concurrently!
+        // For selfEntity only, also include distinct cooldown timer & charge property IDs of configured Quick-Cast entries.
+        uint[] selfProps = CollectSelfQuickCastHydrationPropIds(settings, out uint[] timerPropIds, out uint[] chargePropIds);
+
+        var distinctEntities = new Dictionary<ulong, IEntity>(entityTasks.Count + 1);
+        if (selfEntity is not null && !SafeIsDeleted(selfEntity))
+            distinctEntities[selfId] = selfEntity;
+
+        foreach (var kv in entityTasks)
         {
-            try { charName = await _data.GetCurrentCharacterNameAsync().ConfigureAwait(false); }
-            catch { }
+            IEntity? ent = kv.Value.Result;
+            if (ent is not null && !SafeIsDeleted(ent) && !distinctEntities.ContainsKey(kv.Key))
+                distinctEntities[kv.Key] = ent;
         }
 
-        string selfName = !string.IsNullOrWhiteSpace(selfEntity?.Name)
-            ? selfEntity!.Name
+        Task<string?>? charNameTask = string.IsNullOrWhiteSpace(SafeGetEntityName(selfEntity))
+            ? SafeGetCurrentCharacterNameAsync()
+            : null;
+
+        Task<bool>? selfHydrateTask = null;
+        var wave2Tasks = new List<Task>(distinctEntities.Count + (charNameTask is not null ? 1 : 0));
+        foreach (var kv in distinctEntities)
+        {
+            if (kv.Key == selfId)
+            {
+                selfHydrateTask = SafeHydrateEntityWithStatusAsync(kv.Value, selfProps);
+                wave2Tasks.Add(selfHydrateTask);
+            }
+            else
+            {
+                wave2Tasks.Add(SafeHydrateEntityAsync(kv.Value));
+            }
+        }
+        if (charNameTask is not null)
+            wave2Tasks.Add(charNameTask);
+
+        if (wave2Tasks.Count > 0)
+            await Task.WhenAll(wave2Tasks).ConfigureAwait(false);
+
+        bool selfHydrationSucceeded = selfHydrateTask is not null && selfHydrateTask.Result;
+        string? charName = charNameTask is not null ? charNameTask.Result : null;
+        string selfEntityName = SafeGetEntityName(selfEntity);
+        string selfName = !string.IsNullOrWhiteSpace(selfEntityName)
+            ? selfEntityName
             : (!string.IsNullOrWhiteSpace(charName) ? charName : "Self");
 
+        var list = new List<MemberScanObservation>(partyEntries.Count + 2);
+        var seen = new HashSet<ulong>();
         int? selfSp = null;
-        if (selfEntity is not null && !selfEntity.IsDeleted)
-        {
-            await HydrateLifeStateAsync(selfEntity).ConfigureAwait(false);
-        }
+        double serverTimestamp = 0.0;
+        Dictionary<uint, double>? selfCooldownExpiries = null;
+        Dictionary<uint, int?>? selfChargeObservations = null;
 
-        if (selfEntity is not null && !selfEntity.IsDeleted)
+        // Re-check !IsDeleted strictly AFTER awaiting Wave 2 UpdateProperties.
+        bool hasLiveSelf = selfEntity is not null && !SafeIsDeleted(selfEntity);
+        LocationSample? selfLoc = SafeExtractLocation(selfId, hasLiveSelf ? selfEntity : null);
+
+        if (hasLiveSelf)
         {
+            if (timerPropIds.Length > 0 || chargePropIds.Length > 0)
+            {
+                serverTimestamp = SafeGetServerTimestamp();
+                if (timerPropIds.Length > 0)
+                {
+                    selfCooldownExpiries = new Dictionary<uint, double>(timerPropIds.Length);
+                    for (int t = 0; t < timerPropIds.Length; t++)
+                    {
+                        uint tid = timerPropIds[t];
+                        double? expiry = TryReadDoubleProperty(TryGetEntityProperty(selfEntity!, tid));
+                        selfCooldownExpiries[tid] = expiry ?? 0.0;
+                    }
+                }
+                if (chargePropIds.Length > 0)
+                {
+                    selfChargeObservations = new Dictionary<uint, int?>(chargePropIds.Length);
+                    for (int c = 0; c < chargePropIds.Length; c++)
+                    {
+                        uint cid = chargePropIds[c];
+                        selfChargeObservations[cid] = TryReadSignedIntProperty(TryGetEntityProperty(selfEntity!, cid));
+                    }
+                }
+            }
+
             inRange.Add(selfId);
-            var (lifeStateRaw, hasSoulstoneProp, liveIncapBonus) = ReadEntityLifeHints(selfEntity);
-            bool explicitDown = lifeStateRaw is LifeStatusEvaluator.LifeStateDead or LifeStatusEvaluator.LifeStateIncapacitated
-                || hasSoulstoneProp;
+            var hints = ReadEntityHydratedHints(selfEntity!);
+            bool explicitDown = hints.LifeStateRaw is LifeStatusEvaluator.LifeStateDead or LifeStatusEvaluator.LifeStateIncapacitated
+                || hints.HasSoulstoneProp;
 
             int hp;
             int maxHp;
-            if (!selfEntity.HitPoints_Current.HasValue && !explicitDown)
+            if (!selfEntity!.HitPoints_Current.HasValue && !explicitDown)
             {
                 hp = 0;
                 maxHp = 0;
@@ -1166,102 +3090,183 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
             int tempHp = Math.Max(0, selfEntity.HitPoints_Temp ?? 0);
             int sp = Math.Max(0, selfEntity.SpellPoints_Current ?? 0);
             int maxSp = Math.Max(0, selfEntity.SpellPoints_Max ?? 0);
+            var (selfDist, selfOutOfRange) = LocationDistanceCalculator.EvaluateRangeStatus(
+                isSelf: true,
+                hasLiveEntity: true,
+                settings.MaxCastRangeMeters,
+                selfLoc,
+                selfLoc);
+            bool isHealBlocked = LifeStatusEvaluator.IsPositiveHealBlocked(hints.PositiveHealingMultiplier);
+            bool isRaiseWarded = LifeStatusEvaluator.IsRaiseWarded(hints.ResurrectWardedRaw);
+
             list.Add(new MemberScanObservation(
                 selfId, selfName, hp, maxHp, 0, true, tempHp, sp, maxSp,
-                HasLiveEntity: true, lifeStateRaw, hasSoulstoneProp, liveIncapBonus));
+                HasLiveEntity: true, hints.LifeStateRaw, hints.HasSoulstoneProp, hints.IncapBonus,
+                isHealBlocked, isRaiseWarded, selfDist, selfOutOfRange,
+                hints.PositiveHealingMultiplier, hints.NegativeHealingMultiplier, hints.RepairHealingMultiplier));
             selfSp = selfEntity.SpellPoints_Current;
         }
         else
         {
             list.Add(new MemberScanObservation(
                 selfId, selfName, 0, 0, 0, false, 0, 0, 0,
-                HasLiveEntity: false, null, false, null));
+                HasLiveEntity: false, null, false, null,
+                false, false, 0.0, false, null, null, null));
         }
         seen.Add(selfId);
 
-        IReadOnlyList<IPartyMember>? party = null;
-        try { party = _data.Party?.GetMembers(); }
-        catch { }
-
-        if (party is not null)
+        for (int i = 0; i < partyEntries.Count; i++)
         {
-            int slot = 0;
-            foreach (var m in party)
+            var (m, slot) = partyEntries[i];
+            if (!seen.Add(m.Id))
+                continue;
+
+            bool connected = _partyConnected.TryGetValue(m.Id, out bool knownConn) ? knownConn : true;
+            IEntity? ent = entityTasks.TryGetValue(m.Id, out var task) ? task.Result : null;
+            bool hasLiveEntity = ent is not null && !SafeIsDeleted(ent);
+
+            EntityHydratedHints hints = default;
+            if (hasLiveEntity)
             {
-                if (m is null || m.Id == 0 || m.Id == ulong.MaxValue || m.Id == selfId || !seen.Add(m.Id))
-                    continue;
-                slot++;
-
-                bool connected = _partyConnected.TryGetValue(m.Id, out bool knownConn) ? knownConn : true;
-
-                IEntity? ent = null;
-                try { ent = await _data.GetEntityAsync(m.Id).ConfigureAwait(false); }
-                catch { }
-
-                if (ent is not null && !ent.IsDeleted)
-                {
-                    await HydrateLifeStateAsync(ent).ConfigureAwait(false);
-                }
-
-                // Re-check IsDeleted strictly AFTER awaiting frame-marshaled UpdateProperties.
-                bool hasLiveEntity = ent is not null && !ent.IsDeleted;
-                int? lifeStateRaw = null;
-                bool hasSoulstoneProp = false;
-                int? liveIncapBonus = null;
-                if (hasLiveEntity)
-                {
-                    inRange.Add(m.Id);
-                    (lifeStateRaw, hasSoulstoneProp, liveIncapBonus) = ReadEntityLifeHints(ent!);
-                }
-
-                int hp = (hasLiveEntity ? ent!.HitPoints_Current : null) ?? m.HitPoints;
-                int maxHp = (hasLiveEntity ? ent!.HitPoints_Max : null) ?? m.MaxHitPoints;
-                int tempHp = Math.Max(0, (hasLiveEntity ? ent!.HitPoints_Temp : null) ?? 0);
-                int sp = Math.Max(0, (hasLiveEntity ? ent!.SpellPoints_Current : null) ?? m.SpellPoints);
-                int maxSp = Math.Max(0, (hasLiveEntity ? ent!.SpellPoints_Max : null) ?? m.MaxSpellPoints);
-
-                string name = !string.IsNullOrWhiteSpace(m.Name)
-                    ? m.Name
-                    : (hasLiveEntity && !string.IsNullOrWhiteSpace(ent!.Name) ? ent.Name : $"Member {slot}");
-
-                list.Add(new MemberScanObservation(
-                    m.Id, name, hp, maxHp, slot, connected, tempHp, sp, maxSp,
-                    hasLiveEntity, lifeStateRaw, hasSoulstoneProp, liveIncapBonus));
+                inRange.Add(m.Id);
+                hints = ReadEntityHydratedHints(ent!);
             }
+
+            LocationSample? targetLoc = SafeExtractLocation(m.Id, hasLiveEntity ? ent : null);
+            var (distanceMeters, isOutOfRange) = LocationDistanceCalculator.EvaluateRangeStatus(
+                isSelf: false,
+                hasLiveEntity,
+                settings.MaxCastRangeMeters,
+                selfLoc,
+                targetLoc);
+            bool isHealBlocked = hasLiveEntity && LifeStatusEvaluator.IsPositiveHealBlocked(hints.PositiveHealingMultiplier);
+            bool isRaiseWarded = hasLiveEntity && LifeStatusEvaluator.IsRaiseWarded(hints.ResurrectWardedRaw);
+
+            int hp = (hasLiveEntity ? ent!.HitPoints_Current : null) ?? m.HitPoints;
+            int maxHp = (hasLiveEntity ? ent!.HitPoints_Max : null) ?? m.MaxHitPoints;
+            int tempHp = Math.Max(0, (hasLiveEntity ? ent!.HitPoints_Temp : null) ?? 0);
+            int sp = Math.Max(0, (hasLiveEntity ? ent!.SpellPoints_Current : null) ?? m.SpellPoints);
+            int maxSp = Math.Max(0, (hasLiveEntity ? ent!.SpellPoints_Max : null) ?? m.MaxSpellPoints);
+
+            string entName = hasLiveEntity ? SafeGetEntityName(ent) : "";
+            string name = !string.IsNullOrWhiteSpace(m.Name)
+                ? m.Name
+                : (!string.IsNullOrWhiteSpace(entName) ? entName : $"Member {slot}");
+
+            list.Add(new MemberScanObservation(
+                m.Id, name, hp, maxHp, slot, connected, tempHp, sp, maxSp,
+                hasLiveEntity, hints.LifeStateRaw, hints.HasSoulstoneProp, hints.IncapBonus,
+                isHealBlocked, isRaiseWarded, distanceMeters, isOutOfRange,
+                hints.PositiveHealingMultiplier, hints.NegativeHealingMultiplier, hints.RepairHealingMultiplier));
         }
 
         if (settings.Mode == TrackingMode.SinglePlayer)
         {
-            await TryAddExternalFocusedPlayerAsync(settings, list, seen, inRange).ConfigureAwait(false);
+            IEntity? wave1FocusEnt = externalFocusId > 0 && entityTasks.TryGetValue(externalFocusId, out var focusTask)
+                ? focusTask.Result
+                : null;
+            await TryAddExternalFocusedPlayerAsync(settings, wave1FocusEnt, selfLoc, list, seen, inRange).ConfigureAwait(false);
         }
 
         bool restoreInRange = false;
         bool restoreDeadNonPlayer = false;
-        if (restoreTargetId > 0 && restoreTargetId < ulong.MaxValue)
+        if (restoreTargetId > 0 && restoreTargetId < ulong.MaxValue
+            && entityTasks.TryGetValue(restoreTargetId, out var restoreTask))
         {
-            IEntity? restoreEnt = null;
-            try { restoreEnt = await _data.GetEntityAsync(restoreTargetId).ConfigureAwait(false); }
-            catch { }
-
-            if (restoreEnt is not null && !restoreEnt.IsDeleted)
+            IEntity? restoreEnt = restoreTask.Result;
+            if (restoreEnt is not null && !SafeIsDeleted(restoreEnt))
             {
-                await HydrateLifeStateAsync(restoreEnt).ConfigureAwait(false);
-                if (!restoreEnt.IsDeleted)
-                {
-                    restoreInRange = true;
-                    inRange.Add(restoreTargetId);
-                    LifeState? rLife = SafeGetLifeState(restoreEnt);
-                    restoreDeadNonPlayer = !EntityExtensions.IsPlayer(restoreEnt)
-                        && (rLife == LifeState.Dead || (restoreEnt.HitPoints_Max > 0 && restoreEnt.HitPoints_Current <= 0));
-                }
+                restoreInRange = true;
+                inRange.Add(restoreTargetId);
+                LifeState? rLife = SafeGetLifeState(restoreEnt);
+                restoreDeadNonPlayer = !EntityExtensions.IsPlayer(restoreEnt)
+                    && (rLife == LifeState.Dead || (restoreEnt.HitPoints_Max > 0 && restoreEnt.HitPoints_Current <= 0));
             }
         }
 
-        return new WorldSnapshot(charId, inTown, list.ToArray(), selfSp, restoreInRange, restoreDeadNonPlayer, inRange);
+        double scanMs = (Stopwatch.GetTimestamp() - scanStartTicks) * 1000.0 / Stopwatch.Frequency;
+        Volatile.Write(ref _lastScanDurationMsBits, BitConverter.DoubleToInt64Bits(scanMs));
+        Volatile.Write(ref _lastScanMemberCount, list.Count);
+
+        return new WorldSnapshot(
+            charId,
+            serverName,
+            selfName,
+            inTown,
+            list.ToArray(),
+            selfSp,
+            restoreInRange,
+            restoreDeadNonPlayer,
+            inRange,
+            scanMs,
+            serverTimestamp,
+            selfHydrationSucceeded,
+            selfCooldownExpiries,
+            selfChargeObservations);
+    }
+
+    private uint[] CollectSelfQuickCastHydrationPropIds(
+        Settings settings,
+        out uint[] timerPropIds,
+        out uint[] chargePropIds)
+    {
+        HashSet<uint>? timers = null;
+        HashSet<uint>? charges = null;
+
+        void AddForEntry(QuickCastEntry? entry)
+        {
+            ResolvedActionMetadata? meta = ResolveMetadataForEntry(entry);
+            if (meta is null) return;
+            if (meta.CooldownTimerPropIds is { Length: > 0 } tids)
+            {
+                timers ??= new HashSet<uint>();
+                for (int i = 0; i < tids.Length; i++)
+                    if (tids[i] != 0) timers.Add(tids[i]);
+            }
+            if (meta.RequiredNonZeroPropId is uint cid && cid != 0)
+            {
+                charges ??= new HashSet<uint>();
+                charges.Add(cid);
+            }
+        }
+
+        if (settings.QuickHealPriority is { Length: > 0 } healList)
+        {
+            for (int i = 0; i < healList.Length; i++)
+                AddForEntry(healList[i]);
+        }
+        if (settings.QuickRaisePriority is { Length: > 0 } raiseList)
+        {
+            for (int i = 0; i < raiseList.Length; i++)
+                AddForEntry(raiseList[i]);
+        }
+
+        if (settings.QuickHealHotbar is >= 1 and <= 20 && settings.QuickHealSlot is >= 1 and <= 10)
+            AddForEntry(new QuickCastEntry(settings.QuickHealHotbar, settings.QuickHealSlot, 0));
+        else if (settings.QuickHealHotbar == 0 && settings.QuickHealSpellDid > 0)
+            AddForEntry(new QuickCastEntry(0, 0, (uint)settings.QuickHealSpellDid));
+
+        if (settings.QuickRaiseHotbar is >= 1 and <= 20 && settings.QuickRaiseSlot is >= 1 and <= 10)
+            AddForEntry(new QuickCastEntry(settings.QuickRaiseHotbar, settings.QuickRaiseSlot, 0));
+        else if (settings.QuickRaiseHotbar == 0 && settings.QuickRaiseSpellDid > 0)
+            AddForEntry(new QuickCastEntry(0, 0, (uint)settings.QuickRaiseSpellDid));
+
+        timerPropIds = timers is { Count: > 0 } ? timers.ToArray() : Array.Empty<uint>();
+        chargePropIds = charges is { Count: > 0 } ? charges.ToArray() : Array.Empty<uint>();
+
+        if (timerPropIds.Length == 0 && chargePropIds.Length == 0)
+            return HydratedEntityProps;
+
+        var combined = new HashSet<uint>(HydratedEntityProps);
+        for (int i = 0; i < timerPropIds.Length; i++) combined.Add(timerPropIds[i]);
+        for (int i = 0; i < chargePropIds.Length; i++) combined.Add(chargePropIds[i]);
+        return combined.ToArray();
     }
 
     private async Task TryAddExternalFocusedPlayerAsync(
         Settings settings,
+        IEntity? wave1FocusEnt,
+        LocationSample? selfLoc,
         List<MemberScanObservation> list,
         HashSet<ulong> seen,
         HashSet<ulong> inRange)
@@ -1272,44 +3277,43 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
                 && string.Equals(m.Name, settings.FocusedPlayerName, StringComparison.OrdinalIgnoreCase)));
         if (alreadyPresent) return;
 
-        IEntity? ent = null;
-        if (settings.FocusedPlayerId > 0 && EntityExtensions.IsPlayer(settings.FocusedPlayerId))
-        {
-            try { ent = await _data.GetEntityAsync(settings.FocusedPlayerId).ConfigureAwait(false); }
-            catch { }
-        }
+        IEntity? ent = wave1FocusEnt;
+        bool needsHydration = false;
 
-        if ((ent is null || ent.IsDeleted || !EntityExtensions.IsPlayer(ent)) && !string.IsNullOrWhiteSpace(settings.FocusedPlayerName))
+        if ((ent is null || SafeIsDeleted(ent) || !EntityExtensions.IsPlayer(ent))
+            && !string.IsNullOrWhiteSpace(settings.FocusedPlayerName))
         {
-            IReadOnlyList<IEntity>? entities = null;
-            try { entities = await _data.GetEntitiesAsync().ConfigureAwait(false); }
-            catch { }
-
+            IReadOnlyList<IEntity>? entities = await SafeGetEntitiesAsync().ConfigureAwait(false);
             if (entities is not null)
             {
                 foreach (var candidate in entities)
                 {
-                    if (candidate is null || candidate.IsDeleted || !EntityExtensions.IsPlayer(candidate)) continue;
-                    if (string.Equals(candidate.Name, settings.FocusedPlayerName, StringComparison.OrdinalIgnoreCase))
+                    if (candidate is null || SafeIsDeleted(candidate) || !EntityExtensions.IsPlayer(candidate)) continue;
+                    if (string.Equals(SafeGetEntityName(candidate), settings.FocusedPlayerName, StringComparison.OrdinalIgnoreCase))
                     {
                         ent = candidate;
+                        needsHydration = true;
                         break;
                     }
                 }
             }
         }
 
-        if (ent is null || ent.IsDeleted || ent.InstanceId == 0 || !EntityExtensions.IsPlayer(ent))
+        if (ent is null || SafeIsDeleted(ent) || ent.InstanceId == 0 || !EntityExtensions.IsPlayer(ent))
             return;
 
-        await HydrateLifeStateAsync(ent).ConfigureAwait(false);
-        if (ent.IsDeleted || !seen.Add(ent.InstanceId))
+        if (needsHydration)
+        {
+            await SafeHydrateEntityAsync(ent).ConfigureAwait(false);
+        }
+
+        if (SafeIsDeleted(ent) || !seen.Add(ent.InstanceId))
             return;
 
         inRange.Add(ent.InstanceId);
-        var (lifeStateRaw, hasSoulstoneProp, liveIncapBonus) = ReadEntityLifeHints(ent);
-        bool explicitDown = lifeStateRaw is LifeStatusEvaluator.LifeStateDead or LifeStatusEvaluator.LifeStateIncapacitated
-            || hasSoulstoneProp;
+        var hints = ReadEntityHydratedHints(ent);
+        bool explicitDown = hints.LifeStateRaw is LifeStatusEvaluator.LifeStateDead or LifeStatusEvaluator.LifeStateIncapacitated
+            || hints.HasSoulstoneProp;
 
         int hp;
         int maxHp;
@@ -1327,43 +3331,284 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
         int tempHp = Math.Max(0, ent.HitPoints_Temp ?? 0);
         int sp = Math.Max(0, ent.SpellPoints_Current ?? 0);
         int maxSp = Math.Max(0, ent.SpellPoints_Max ?? 0);
-        string name = !string.IsNullOrWhiteSpace(ent.Name)
-            ? ent.Name
+        LocationSample? targetLoc = SafeExtractLocation(ent.InstanceId, ent);
+        var (distanceMeters, isOutOfRange) = LocationDistanceCalculator.EvaluateRangeStatus(
+            isSelf: false,
+            hasLiveEntity: true,
+            settings.MaxCastRangeMeters,
+            selfLoc,
+            targetLoc);
+        bool isHealBlocked = LifeStatusEvaluator.IsPositiveHealBlocked(hints.PositiveHealingMultiplier);
+        bool isRaiseWarded = LifeStatusEvaluator.IsRaiseWarded(hints.ResurrectWardedRaw);
+        string entName = SafeGetEntityName(ent);
+        string name = !string.IsNullOrWhiteSpace(entName)
+            ? entName
             : (!string.IsNullOrWhiteSpace(settings.FocusedPlayerName)
                 ? settings.FocusedPlayerName
                 : $"Player 0x{ent.InstanceId:X}");
         list.Add(new MemberScanObservation(
             ent.InstanceId, name, hp, maxHp, -1, true, tempHp, sp, maxSp,
-            HasLiveEntity: true, lifeStateRaw, hasSoulstoneProp, liveIncapBonus));
+            HasLiveEntity: true, hints.LifeStateRaw, hints.HasSoulstoneProp, hints.IncapBonus,
+            isHealBlocked, isRaiseWarded, distanceMeters, isOutOfRange,
+            hints.PositiveHealingMultiplier, hints.NegativeHealingMultiplier, hints.RepairHealingMultiplier));
     }
 
-    private static async Task HydrateLifeStateAsync(IEntity? entity)
+    private readonly record struct EntityHydratedHints(
+        int? LifeStateRaw,
+        bool HasSoulstoneProp,
+        int? IncapBonus,
+        float? PositiveHealingMultiplier,
+        float? NegativeHealingMultiplier,
+        float? RepairHealingMultiplier,
+        int? ResurrectWardedRaw);
+
+    private ulong? SafeGetCurrentCharacterId()
     {
-        if (entity is null || entity.IsDeleted)
+        try { return _data.GetCurrentCharacterId(); }
+        catch (Exception ex) { LogErrorRateLimited("get-char-id", ex); return null; }
+    }
+
+    private string? SafeGetServerName()
+    {
+        try { return _data.GetServerName(); }
+        catch (Exception ex) { LogErrorRateLimited("get-server-name", ex); return null; }
+    }
+
+    private IReadOnlyList<IPartyMember>? SafeGetPartyMembers()
+    {
+        try { return _data.Party?.GetMembers(); }
+        catch (Exception ex) { LogErrorRateLimited("get-party-members", ex); return null; }
+    }
+
+    private async Task<bool> SafeInTownAsync()
+    {
+        try { return (await _data.InTownAsync().ConfigureAwait(false)) == true; }
+        catch (Exception ex) { LogErrorRateLimited("in-town", ex); return false; }
+    }
+
+    private async Task<IEntity?> SafeGetEntityAsync(ulong id)
+    {
+        try { return await _data.GetEntityAsync(id).ConfigureAwait(false); }
+        catch (Exception ex) { LogErrorRateLimited("get-entity", ex); return null; }
+    }
+
+    private async Task<IEntity?> SafeGetCurrentCharacterAsync()
+    {
+        try { return await _data.GetCurrentCharacterAsync().ConfigureAwait(false); }
+        catch (Exception ex) { LogErrorRateLimited("get-current-char", ex); return null; }
+    }
+
+    private async Task<string?> SafeGetCurrentCharacterNameAsync()
+    {
+        try { return await _data.GetCurrentCharacterNameAsync().ConfigureAwait(false); }
+        catch (Exception ex) { LogErrorRateLimited("get-current-char-name", ex); return null; }
+    }
+
+    private async Task<IReadOnlyList<IEntity>?> SafeGetEntitiesAsync()
+    {
+        try { return await _data.GetEntitiesAsync().ConfigureAwait(false); }
+        catch (Exception ex) { LogErrorRateLimited("get-entities", ex); return null; }
+    }
+
+    private async Task SafeHydrateEntityAsync(IEntity? entity)
+    {
+        if (entity is null || SafeIsDeleted(entity))
             return;
 
         try
         {
-            await entity.UpdateProperties(LifeStateProps).ConfigureAwait(false);
+            await entity.UpdateProperties(HydratedEntityProps).ConfigureAwait(false);
         }
-        catch { }
+        catch (Exception ex)
+        {
+            LogErrorRateLimited("update-props", ex);
+        }
     }
 
-    private static LifeState? SafeGetLifeState(IEntity entity)
+    private async Task<bool> SafeHydrateEntityWithStatusAsync(IEntity? entity, uint[] propIds)
+    {
+        if (entity is null || SafeIsDeleted(entity))
+            return false;
+
+        try
+        {
+            await entity.UpdateProperties(propIds).ConfigureAwait(false);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            LogErrorRateLimited("update-self-props", ex);
+            return false;
+        }
+    }
+
+    private double SafeGetServerTimestamp()
+    {
+        try
+        {
+            double ts = _data.GetServerTimestamp();
+            return double.IsFinite(ts) && ts > 0.0 ? ts : 0.0;
+        }
+        catch (Exception ex)
+        {
+            LogErrorRateLimited("server-timestamp", ex);
+            return 0.0;
+        }
+    }
+
+    private async Task<ICharacter?> SafeGetCharacterBuildDataAsync(ulong charId)
+    {
+        try { return await _data.GetCharacterBuildDataAsync(charId).ConfigureAwait(false); }
+        catch (Exception ex)
+        {
+            LogErrorRateLimited("char-build-data", ex);
+            return null;
+        }
+    }
+
+    private double? TryReadDoubleProperty(IProperty? prop)
+    {
+        if (prop is null) return null;
+        try
+        {
+            if (prop is IDoubleProperty dp && dp.DoubleValue is { } dv)
+                return double.IsFinite(dv) ? dv : null;
+            if (prop is IFloatProperty fp && fp.FloatValue is { } fv)
+                return float.IsFinite(fv) ? fv : null;
+            if (prop is IInt64Property i64 && i64.Int64Value is { } lv)
+                return lv;
+            if (prop is IInt32Property i32 && i32.Int32Value is { } iv)
+                return iv;
+            if (prop is IUInt32Property u32 && u32.UInt32Value is { } uv)
+                return uv;
+
+            return prop.Value switch
+            {
+                double d when double.IsFinite(d) => d,
+                float f when float.IsFinite(f) => f,
+                long l => l,
+                ulong ul => ul,
+                int v => v,
+                uint u => u,
+                _ => null
+            };
+        }
+        catch (Exception ex)
+        {
+            LogErrorRateLimited("read-double-prop", ex);
+            return null;
+        }
+    }
+
+    private int? TryReadSignedIntProperty(IProperty? prop)
+    {
+        if (prop is null) return null;
+        try
+        {
+            if (prop is IInt32Property i32 && i32.Int32Value is { } iv)
+                return iv;
+            if (prop is IUInt32Property u32 && u32.UInt32Value is { } uv)
+                return uv <= int.MaxValue ? (int)uv : int.MaxValue;
+            if (prop is IInt64Property i64 && i64.Int64Value is { } lv)
+                return (int)Math.Clamp(lv, int.MinValue, int.MaxValue);
+            if (prop is IByteProperty bp)
+                return bp.ByteValue;
+            if (prop is IFloatProperty fp && fp.FloatValue is { } fv && float.IsFinite(fv))
+                return (int)Math.Round(fv);
+            if (prop is IDoubleProperty dp && dp.DoubleValue is { } dv && double.IsFinite(dv))
+                return (int)Math.Round(dv);
+
+            return prop.Value switch
+            {
+                int v => v,
+                uint u => u <= int.MaxValue ? (int)u : int.MaxValue,
+                long l => (int)Math.Clamp(l, int.MinValue, int.MaxValue),
+                byte b => b,
+                short s => s,
+                ushort us => us,
+                float f when float.IsFinite(f) => (int)Math.Round(f),
+                double d when double.IsFinite(d) => (int)Math.Round(d),
+                _ => null
+            };
+        }
+        catch (Exception ex)
+        {
+            LogErrorRateLimited("read-int-prop", ex);
+            return null;
+        }
+    }
+
+    private bool SafeIsDeleted(IEntity entity)
+    {
+        try { return entity.IsDeleted; }
+        catch (Exception ex) { LogErrorRateLimited("entity-is-deleted", ex); return true; }
+    }
+
+    private string SafeGetEntityName(IEntity? entity)
+    {
+        if (entity is null) return "";
+        try { return entity.Name ?? ""; }
+        catch (Exception ex) { LogErrorRateLimited("entity-name", ex); return ""; }
+    }
+
+    private LocationSample? SafeExtractLocation(ulong entityId, IEntity? ent)
+    {
+        ILocation? loc = null;
+        Vector3? entPos = null;
+        if (ent is not null)
+        {
+            try { loc = ent.Location; }
+            catch (Exception ex) { LogErrorRateLimited("entity-location", ex); }
+            try { entPos = ent.Position; }
+            catch (Exception ex) { LogErrorRateLimited("entity-position", ex); }
+        }
+
+        if (loc is null && entityId != 0 && entityId != ulong.MaxValue)
+        {
+            try { loc = _data.GetEntityLocation(entityId); }
+            catch (Exception ex) { LogErrorRateLimited("provider-location", ex); }
+        }
+
+        if (loc is null)
+            return null;
+
+        try
+        {
+            return new LocationSample(
+                loc.Region,
+                loc.InstanceId,
+                loc.LandblockRaw,
+                loc.LandblockX,
+                loc.LandblockY,
+                loc.Indoors,
+                loc.Position ?? entPos);
+        }
+        catch (Exception ex)
+        {
+            LogErrorRateLimited("extract-location", ex);
+            return null;
+        }
+    }
+
+    private LifeState? SafeGetLifeState(IEntity entity)
     {
         try { return entity.LifeState(); }
-        catch { return null; }
+        catch (Exception ex) { LogErrorRateLimited("entity-lifestate", ex); return null; }
     }
 
-    private static (int? LifeStateRaw, bool HasSoulstoneProp, int? IncapBonus) ReadEntityLifeHints(IEntity ent)
+    private EntityHydratedHints ReadEntityHydratedHints(IEntity ent)
     {
         int? lifeStateRaw = SafeGetLifeState(ent) is { } ls ? (int)ls : TryReadLifeStateProperty(ent);
         bool hasSoulstone = IsActiveSoulstoneProperty(TryGetEntityProperty(ent, SoulStonePropertyId));
         int? incapBonus = TryReadNonNegativeIntProperty(TryGetEntityProperty(ent, IncapacitatedBonusPropertyId));
-        return (lifeStateRaw, hasSoulstone, incapBonus);
+        float? posMult = TryReadFloatProperty(TryGetEntityProperty(ent, PositiveDamageVulnerabilityPropertyId));
+        float? negMult = TryReadFloatProperty(TryGetEntityProperty(ent, NegativeDamageVulnerabilityPropertyId));
+        float? repMult = TryReadFloatProperty(TryGetEntityProperty(ent, RepairDamageVulnerabilityPropertyId));
+        int? resurrectWarded = TryReadIntOrBoolProperty(TryGetEntityProperty(ent, DeathIsResurrectWardedPropertyId));
+        return new EntityHydratedHints(lifeStateRaw, hasSoulstone, incapBonus, posMult, negMult, repMult, resurrectWarded);
     }
 
-    private static IProperty? TryGetEntityProperty(IEntity ent, uint propertyId)
+    private IProperty? TryGetEntityProperty(IEntity ent, uint propertyId)
     {
         try
         {
@@ -1371,13 +3616,14 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
                 ?? ent.InstanceProperties?.GetProperty(propertyId)
                 ?? ent.DetailedProperties?.GetProperty(propertyId);
         }
-        catch
+        catch (Exception ex)
         {
+            LogErrorRateLimited("get-entity-prop", ex);
             return null;
         }
     }
 
-    private static int? TryReadLifeStateProperty(IEntity ent)
+    private int? TryReadLifeStateProperty(IEntity ent)
     {
         IProperty? prop = TryGetEntityProperty(ent, LifeStatePropertyId);
         if (prop is null) return null;
@@ -1395,13 +3641,14 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
                 _ => null
             };
         }
-        catch
+        catch (Exception ex)
         {
+            LogErrorRateLimited("read-lifestate-prop", ex);
             return null;
         }
     }
 
-    private static bool IsActiveSoulstoneProperty(IProperty? prop)
+    private bool IsActiveSoulstoneProperty(IProperty? prop)
     {
         if (prop is null) return false;
         try
@@ -1422,13 +3669,14 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
                 _ => false
             };
         }
-        catch
+        catch (Exception ex)
         {
+            LogErrorRateLimited("read-soulstone-prop", ex);
             return false;
         }
     }
 
-    private static int? TryReadNonNegativeIntProperty(IProperty? prop)
+    private int? TryReadNonNegativeIntProperty(IProperty? prop)
     {
         if (prop is null) return null;
         try
@@ -1454,13 +3702,84 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
                 _ => null
             };
         }
-        catch
+        catch (Exception ex)
         {
+            LogErrorRateLimited("read-incap-bonus", ex);
             return null;
         }
     }
 
-    private WatchedMemberSnapshot EvaluateAndTrackObservationLocked(MemberScanObservation obs)
+    private float? TryReadFloatProperty(IProperty? prop)
+    {
+        if (prop is null) return null;
+        try
+        {
+            if (prop is IFloatProperty fp && fp.FloatValue is { } fv)
+                return float.IsFinite(fv) ? fv : null;
+            if (prop is IDoubleProperty dp && dp.DoubleValue is { } dv && double.IsFinite(dv))
+                return float.IsFinite((float)dv) ? (float)dv : null;
+            if (prop is IInt32Property i32 && i32.Int32Value is { } iv)
+                return iv;
+            if (prop is IUInt32Property u32 && u32.UInt32Value is { } uv)
+                return uv;
+            if (prop is IByteProperty bp)
+                return bp.ByteValue;
+
+            return prop.Value switch
+            {
+                float f when float.IsFinite(f) => f,
+                double d when double.IsFinite(d) && float.IsFinite((float)d) => (float)d,
+                int v => v,
+                uint u => u,
+                long lv => lv,
+                byte bv => bv,
+                decimal mv => (float)mv,
+                _ => null
+            };
+        }
+        catch (Exception ex)
+        {
+            LogErrorRateLimited("read-float-prop", ex);
+            return null;
+        }
+    }
+
+    private int? TryReadIntOrBoolProperty(IProperty? prop)
+    {
+        if (prop is null) return null;
+        try
+        {
+            if (prop is IInt32Property i32 && i32.Int32Value is { } iv)
+                return iv;
+            if (prop is IUInt32Property u32 && u32.UInt32Value is { } uv)
+                return uv != 0 ? 1 : 0;
+            if (prop is IInt64Property i64 && i64.Int64Value is { } lv)
+                return lv != 0 ? 1 : 0;
+            if (prop is IByteProperty bp)
+                return bp.ByteValue;
+
+            return prop.Value switch
+            {
+                bool b => b ? 1 : 0,
+                int v => v,
+                uint u => u != 0 ? 1 : 0,
+                long l => l != 0 ? 1 : 0,
+                ulong ul => ul != 0 ? 1 : 0,
+                byte bt => bt,
+                short s => s,
+                ushort us => us != 0 ? 1 : 0,
+                sbyte sb => sb,
+                _ => null
+            };
+        }
+        catch (Exception ex)
+        {
+            LogErrorRateLimited("read-ward-prop", ex);
+            return null;
+        }
+    }
+
+    private WatchedMemberSnapshot EvaluateAndTrackObservationLocked(MemberScanObservation obs, double now)
     {
         if (obs.HasLiveEntity && obs.LiveIncapBonus is >= 0)
             _cachedIncapBonus[obs.Id] = obs.LiveIncapBonus.Value;
@@ -1490,6 +3809,22 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
             cachedIncapBonus,
             _settings.FallbackDeathHp);
 
+        bool isOutOfRange = obs.IsOutOfRange;
+        if (obs.PartySlotIndex == 0 || !double.IsFinite(_settings.MaxCastRangeMeters) || _settings.MaxCastRangeMeters <= 0.0)
+        {
+            isOutOfRange = false;
+        }
+        else if (!obs.HasLiveEntity)
+        {
+            isOutOfRange = true;
+        }
+        else if (obs.DistanceMeters is double distMeters)
+        {
+            isOutOfRange = distMeters > _settings.MaxCastRangeMeters;
+        }
+
+        bool isRaiseLockedOut = isTrulyDead && _raiseLockout.IsLockedOut(obs.Id, now);
+
         return new WatchedMemberSnapshot(
             obs.Id,
             obs.Name,
@@ -1501,7 +3836,15 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
             isTrulyDead,
             obs.TempHitPoints,
             obs.SpellPoints,
-            obs.MaxSpellPoints);
+            obs.MaxSpellPoints,
+            obs.IsHealBlocked,
+            obs.IsRaiseWarded,
+            obs.DistanceMeters,
+            isOutOfRange,
+            obs.PositiveHealingMultiplier,
+            obs.NegativeHealingMultiplier,
+            obs.RepairHealingMultiplier,
+            isRaiseLockedOut);
     }
 
     private void PruneLifeCachesLocked(HashSet<ulong> activeIds)
@@ -1528,15 +3871,22 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
             _streakTracker.Reset();
             _reflexTracker.Reset();
             _restoreTracker.Reset();
+            ResetRaiseLockoutLocked();
+            _cooldownTracker.Reset();
+            Volatile.Write(ref _quickCastReadiness, QuickCastReadinessSnapshot.Empty);
+            ResetCharacterSessionAbilityState();
             _partyConnected.Clear();
             _mutedIds.Clear();
             _mutedNames.Clear();
+            PublishMuteSnapshotLocked();
             _confirmedDeadIds.Clear();
             _cachedIncapBonus.Clear();
             _nextAutoAllowedAt = 0;
             _pendingRestoreTargetId = 0;
             _character = world.CharacterId;
             _inTown = false;
+            _loggedFirstPartyScan = false;
+            _lastLoggedPartyCount = -1;
             Volatile.Write(ref _characterIdBits, unchecked((long)(world.CharacterId ?? 0)));
             ClearSelfCast();
             _prevSelfSp = null;
@@ -1557,6 +3907,9 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
             _streakTracker.Reset();
             _reflexTracker.Reset();
             _restoreTracker.Reset();
+            ResetRaiseLockoutLocked();
+            _cooldownTracker.Reset();
+            Volatile.Write(ref _quickCastReadiness, QuickCastReadinessSnapshot.Empty);
             _confirmedDeadIds.Clear();
             _cachedIncapBonus.Clear();
             _pendingRestoreTargetId = 0;
@@ -1571,16 +3924,29 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
         {
             var obs = world.Observations[i];
             activeIds.Add(obs.Id);
-            members[i] = EvaluateAndTrackObservationLocked(obs);
+            members[i] = EvaluateAndTrackObservationLocked(obs, now);
         }
         PruneLifeCachesLocked(activeIds);
+        PruneRaiseLockoutLocked(members, now);
+        SyncRaiseLockoutArrayInPlace(members, now);
         Volatile.Write(ref _members, members);
+        if (_mutedIds.Count > 0)
+            PublishMuteSnapshotLocked();
 
         if (_settings.PluginEnabled && _prevSelfSp.HasValue && world.SelfSpellPoints.HasValue && world.SelfSpellPoints.Value < _prevSelfSp.Value)
         {
             RecordSelfCast(now);
         }
         _prevSelfSp = world.SelfSpellPoints;
+
+        _cooldownTracker.UpdateServerSnapshot(
+            world.ServerTimestamp,
+            world.SelfCooldownExpiries,
+            world.SelfChargeObservations,
+            world.SelfHydrationSucceeded,
+            now);
+        _cooldownTracker.PruneExpiredLocal(now);
+        PublishQuickCastReadinessLocked(now);
 
         if (!_settings.PluginEnabled || _settings.Mode == TrackingMode.Off)
         {
@@ -1656,7 +4022,9 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
                     && IsGameForegroundOrActive())
                 {
                     var target = current.FirstOrDefault(m => m.Id == alertId);
-                    if (target is not null)
+                    if (target is not null
+                        && target.IsActionableTarget
+                        && !(target.IsTrulyDead && _raiseLockout.IsLockedOut(target.Id, now)))
                     {
                         int recoverAt = Math.Min(100, _settings.HpThresholdPercent + _settings.RecoveryHysteresisPercent);
                         bool prevHealedBypass = _lastAutoTargetPlayerId != 0
@@ -1833,7 +4201,10 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
             string? name = _data.GetCharacterNameFromId(targetId);
             if (!string.IsNullOrWhiteSpace(name)) return name;
         }
-        catch { }
+        catch (Exception ex)
+        {
+            LogErrorRateLimited("resolve-name-sync", ex);
+        }
 
         return "";
     }
@@ -1841,10 +4212,14 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
     private HotKeyEventArgs? SafeGetKeymapHotkey(string action)
     {
         try { return _data.Keymap?.GetHotkey(action); }
-        catch { return null; }
+        catch (Exception ex)
+        {
+            LogErrorRateLimited("get-keymap-hotkey", ex);
+            return null;
+        }
     }
 
-    private void DrainHotkeysLocked(double now, ref string? deferredClipboard)
+    private void DrainHotkeysLocked(double now, ref string? deferredClipboard, ref string? deferredChat)
     {
         if (_hotkeyCaptureActive)
         {
@@ -1867,11 +4242,11 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
 
             _hotkeys.UpdatePollKeyState(hk.VirtualKey, true);
             if (_hotkeys.UpdateSdkKeyState(hk.VirtualKey, true))
-                DispatchHotkeyLocked(hk.VirtualKey, hk.Ctrl, hk.Shift, hk.Alt, now, ref deferredClipboard);
+                DispatchHotkeyLocked(hk.VirtualKey, hk.Ctrl, hk.Shift, hk.Alt, now, ref deferredClipboard, ref deferredChat);
         }
     }
 
-    private void PollForegroundHotkeysLocked(double now, ref string? deferredClipboard)
+    private void PollForegroundHotkeysLocked(double now, ref string? deferredClipboard, ref string? deferredChat)
     {
         if (!OperatingSystem.IsWindows())
             return;
@@ -1916,7 +4291,7 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
             if (!down)
                 _hotkeys.ReleaseSdkKey(vk);
             if (_hotkeys.UpdatePollKeyState(vk, down))
-                DispatchHotkeyLocked(vk, ctrl, shift, alt, now, ref deferredClipboard);
+                DispatchHotkeyLocked(vk, ctrl, shift, alt, now, ref deferredClipboard, ref deferredChat);
         }
     }
 
@@ -1928,7 +4303,7 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
         keys[count++] = vk;
     }
 
-    private void DispatchHotkeyLocked(int virtualKey, bool ctrl, bool shift, bool alt, double now, ref string? deferredClipboard)
+    private void DispatchHotkeyLocked(int virtualKey, bool ctrl, bool shift, bool alt, double now, ref string? deferredClipboard, ref string? deferredChat)
     {
         if (_hotkeys.ShouldTrigger(_settings.TogglePluginHotkey, virtualKey, ctrl, shift, alt, now))
         {
@@ -1961,9 +4336,19 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
         }
         if (_hotkeys.ShouldTrigger(_settings.QuickCastCriticalHotkey, virtualKey, ctrl, shift, alt, now))
         {
-            WatchedMemberSnapshot? target = ResolveHighestPriorityMemberLocked(now);
+            WatchedMemberSnapshot? target = ResolveHighestPriorityMemberLocked(now, out List<string>? skippedReasons);
             if (target is not null)
-                QuickCastOnMemberLocked(target, now, out _);
+            {
+                QuickCastOnMemberLocked(target, now, out _, out string? skipChat);
+                if (skippedReasons is { Count: > 0 })
+                    deferredChat = "Skipped non-actionable allies: " + string.Join("; ", skippedReasons);
+                else if (!string.IsNullOrEmpty(skipChat))
+                    deferredChat = skipChat;
+            }
+            else if (skippedReasons is { Count: > 0 })
+            {
+                deferredChat = "Quick-Cast skipped: " + string.Join("; ", skippedReasons);
+            }
             return;
         }
         if (_hotkeys.ShouldTrigger(_settings.ResetSavedHotkey, virtualKey, ctrl, shift, alt, now))
@@ -2012,6 +4397,7 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
         _streakTracker.Reset();
         _reflexTracker.Reset();
         _restoreTracker.Reset();
+        ResetRaiseLockoutLocked();
         _pendingRestoreTargetId = 0;
         _nextAutoAllowedAt = 0;
         ClearSelfCast();
@@ -2080,32 +4466,89 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
         EvaluateLocked(now);
     }
 
-    private WatchedMemberSnapshot? ResolveHighestPriorityMemberLocked(double now)
+    private WatchedMemberSnapshot? ResolveHighestPriorityMemberLocked(double now) =>
+        ResolveHighestPriorityMemberLocked(now, out _);
+
+    private WatchedMemberSnapshot? ResolveHighestPriorityMemberLocked(double now, out List<string>? skippedReasons)
     {
+        skippedReasons = null;
         WatchedMemberSnapshot[] current = _members;
         AlertBannerView view = _state.Evaluate(current, _settings, now, targetingStatus: _lastTargetStatus, inTown: _inTown, isMuted: IsMemberMutedLocked);
         var watched = HealerState.FilterWatched(current, _settings, IsMemberMutedLocked);
 
+        bool IsEligible(WatchedMemberSnapshot m) =>
+            m.Connected
+            && m.Id != 0
+            && m.IsActionableTarget
+            && !(m.IsTrulyDead && _raiseLockout.IsLockedOut(m.Id, now));
+
+        for (int i = 0; i < watched.Count; i++)
+        {
+            var m = watched[i];
+            if (!m.Connected || m.Id == 0 || IsEligible(m))
+                continue;
+
+            bool needsAttention = m.IsTrulyDead
+                || m.IsIncapacitated
+                || (m.MaxHitPoints > 0 && m.EffectivePercent(_settings.IncludeTempHpInThreshold) <= _settings.HpThresholdPercent);
+            if (needsAttention && DescribeSkipReasonLocked(m, now) is { } reason)
+            {
+                skippedReasons ??= new List<string>(4);
+                skippedReasons.Add(reason);
+            }
+        }
+
         WatchedMemberSnapshot? target = null;
         if (view.AlertPlayerId is { } alertId)
-            target = watched.FirstOrDefault(m => m.Id == alertId);
+            target = watched.FirstOrDefault(m => m.Id == alertId && IsEligible(m));
+
+        bool useTempHp = _settings.IncludeTempHpInThreshold;
+        int threshold = _settings.HpThresholdPercent;
+
+        int PriorityRank(WatchedMemberSnapshot m)
+        {
+            if (m.IsIncapacitated) return 0;
+            if (!m.IsTrulyDead && m.MaxHitPoints > 0 && m.EffectivePercent(useTempHp) <= threshold) return 1;
+            if (m.IsTrulyDead) return 2;
+            return 3;
+        }
 
         target ??= watched
-            .Where(m => m.Connected && m.Id != 0)
-            .OrderBy(m => m.IsIncapacitated ? 0 : m.IsTrulyDead ? 2 : 1)
-            .ThenBy(m => m.EffectivePercent(_settings.IncludeTempHpInThreshold))
+            .Where(IsEligible)
+            .OrderBy(PriorityRank)
+            .ThenBy(m => m.EffectivePercent(useTempHp))
             .ThenBy(m => m.PartySlotIndex)
+            .ThenBy(m => m.Id)
             .FirstOrDefault();
+
+        if (target is null && skippedReasons is null)
+        {
+            for (int i = 0; i < watched.Count; i++)
+            {
+                var m = watched[i];
+                if (!m.Connected || m.Id == 0 || IsEligible(m))
+                    continue;
+                if (DescribeSkipReasonLocked(m, now) is { } reason)
+                {
+                    skippedReasons ??= new List<string>(4);
+                    skippedReasons.Add(reason);
+                }
+            }
+        }
 
         return target;
     }
 
     private bool TargetCriticalLocked(double now, bool bypassCooldown)
     {
-        WatchedMemberSnapshot? target = ResolveHighestPriorityMemberLocked(now);
+        WatchedMemberSnapshot? target = ResolveHighestPriorityMemberLocked(now, out List<string>? skippedReasons);
         if (target is null)
         {
-            _state.SetNotice("NO WATCHED TARGET", "No connected party or focused player", 2.0, now);
+            string detail = skippedReasons is { Count: > 0 }
+                ? string.Join("; ", skippedReasons)
+                : "No actionable party or focused player";
+            _lastTargetStatus = detail;
+            _state.SetNotice("NO WATCHED TARGET", detail, 2.0, now);
             EvaluateLocked(now);
             return false;
         }
@@ -2212,20 +4655,27 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
         }
     }
 
-    private static IntPtr SafeGetGameWindowHandle(IDdoGameDataProvider data)
+    private IntPtr SafeGetGameWindowHandle(IDdoGameDataProvider data)
     {
         try { return data.GetGameWindowHandle(); }
-        catch { return IntPtr.Zero; }
+        catch (Exception ex)
+        {
+            LogErrorRateLimited("game-window-handle", ex);
+            return IntPtr.Zero;
+        }
     }
 
-    private static int ResolveGamePid(IDdoGameDataProvider data, IntPtr gameWindow)
+    private int ResolveGamePid(IDdoGameDataProvider data, IntPtr gameWindow)
     {
         try
         {
             if (data.GameProcess is { HasExited: false } proc)
                 return proc.Id;
         }
-        catch { }
+        catch (Exception ex)
+        {
+            LogErrorRateLimited("game-process-pid", ex);
+        }
 
         if (OperatingSystem.IsWindows() && gameWindow != IntPtr.Zero)
         {
@@ -2235,43 +4685,83 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
         return 0;
     }
 
-    private static void PlayAlertBeep()
+    private void PlayAlertBeep()
     {
         if (!OperatingSystem.IsWindows()) return;
         try { _ = MessageBeep(MbIconExclamation); }
-        catch { }
+        catch (Exception ex)
+        {
+            LogErrorRateLimited("alert-beep", ex);
+        }
     }
 
     private static bool IsKeyDown(int virtualKey) => (GetAsyncKeyState(virtualKey) & 0x8000) != 0;
 
+    private void LogErrorRateLimited(string category, Exception ex)
+    {
+        if (string.IsNullOrWhiteSpace(category) || ex is null)
+            return;
+
+        double now = Now;
+        long nowBits = BitConverter.DoubleToInt64Bits(now);
+
+        if (_errorLogTimestamps.TryGetValue(category, out long lastBits))
+        {
+            double last = BitConverter.Int64BitsToDouble(lastBits);
+            if ((now - last) < ErrorLogCooldownSeconds)
+                return;
+            _errorLogTimestamps[category] = nowBits;
+        }
+        else
+        {
+            if (_errorLogTimestamps.Count >= MaxErrorCooldownEntries)
+                _errorLogTimestamps.Clear();
+            _errorLogTimestamps[category] = nowBits;
+        }
+
+        Log($"[WARN:{category}] {ex.GetType().Name}: {ex.Message}");
+    }
+
     private void Log(string message)
     {
-        try
+        lock (_logLock)
         {
-            string path = Path.Combine(Folder, "healers-helper.log");
-            if (File.Exists(path) && new FileInfo(path).Length > 256 * 1024)
-                File.Move(path, path + ".previous", true);
-            File.AppendAllText(path, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {message}{Environment.NewLine}");
+            try
+            {
+                string path = Path.Combine(Folder, "healers-helper.log");
+                if (File.Exists(path) && new FileInfo(path).Length > 256 * 1024)
+                    File.Move(path, path + ".previous", true);
+                File.AppendAllText(path, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {message}{Environment.NewLine}");
+            }
+            catch
+            {
+                // Avoid recursive logging failures.
+            }
         }
-        catch { }
     }
 
     public void Dispose()
     {
+        bool shouldFlush = false;
         lock (_gate)
         {
             if (_disposed) return;
             _disposed = true;
+            shouldFlush = true;
             _pluginEnabledFlag = false;
             _hotkeyCaptureActive = false;
             Interlocked.Exchange(ref _pendingUiClipboardText, null);
             _timer.Dispose();
+            _saveTimer.Dispose();
             try
             {
                 _events.OnChatCommand?.RemoveHandler("hh");
                 _events.OnChatCommand?.RemoveHandler("healershelper");
             }
-            catch { }
+            catch (Exception ex)
+            {
+                LogErrorRateLimited("remove-chat-handler", ex);
+            }
 
             while (_hotkeyQueue.TryDequeue(out _)) { }
             _state.Reset();
@@ -2279,10 +4769,15 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
             _streakTracker.Reset();
             _reflexTracker.Reset();
             _restoreTracker.Reset();
+            ResetRaiseLockoutLocked();
+            _cooldownTracker.Reset();
+            Volatile.Write(ref _quickCastReadiness, QuickCastReadinessSnapshot.Empty);
+            ResetCharacterSessionAbilityState();
             _hotkeys.Reset();
             _partyConnected.Clear();
             _mutedIds.Clear();
             _mutedNames.Clear();
+            PublishMuteSnapshotLocked();
             _confirmedDeadIds.Clear();
             _cachedIncapBonus.Clear();
             _pendingRestoreTargetId = 0;
@@ -2302,6 +4797,11 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
                 "",
                 _settings.PluginEnabled,
                 _settings.PeopleSaved));
+        }
+
+        if (shouldFlush)
+        {
+            FlushPendingSave();
         }
     }
 

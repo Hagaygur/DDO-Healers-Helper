@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Numerics;
 using System.Text.Json;
 using VoK.HealersHelper;
 
@@ -120,6 +121,49 @@ internal static class ContractSnapshot
         var mutedLow = new HealerState().Evaluate(new[] { triageMembers[0], triageMembers[2] }, settings, 33.0, isMuted: m => m.Id == 3);
         var raidKeymap = TargetPolicy.EvaluateRaidKeymapReadiness(a => a is "TARGET_FELLOW_7_KEY" or "TARGET_FELLOW_8_KEY");
 
+        var paleMasterSnap = new WatchedMemberSnapshot(
+            10, "Lich", 20, 200, 1, true, false,
+            IsHealBlocked: LifeStatusEvaluator.IsPositiveHealBlocked(0f),
+            PositiveHealingMultiplier: 0f,
+            NegativeHealingMultiplier: 1f);
+        var wardedDeadSnap = new WatchedMemberSnapshot(
+            11, "Warded", -20, 200, 2, true, true, IsTrulyDead: true,
+            IsRaiseWarded: LifeStatusEvaluator.IsRaiseWarded(1));
+        var oorIncapSnap = new WatchedMemberSnapshot(
+            12, "FarTank", -5, 200, 3, true, true, IsTrulyDead: false,
+            DistanceMeters: 50.0, IsOutOfRange: true);
+        var actionableSnap = new WatchedMemberSnapshot(13, "Cleric", 80, 200, 4, true, false);
+        var actionableEval = new HealerState().Evaluate(
+            new[] { triageMembers[0], paleMasterSnap, wardedDeadSnap, oorIncapSnap, actionableSnap },
+            settings,
+            40.0);
+        var locA = new LocationSample(1, 100, 0x0A050000u, 10, 5, false, new Vector3(155f, 0f, 0f));
+        var locB = new LocationSample(1, 100, 0x0B050000u, 11, 5, false, new Vector3(5f, 0f, 0f));
+        bool strideOk = LocationDistanceCalculator.TryComputeDistanceMeters(locA, locB, out double strideDist)
+            && Math.Abs(strideDist - 10.0) < 0.001;
+        var lockout = new RaiseLockoutTracker();
+        bool lockoutOk = !lockout.RecordAttempt(42, 10.0)
+            && lockout.RecordAttempt(42, 11.0)
+            && lockout.IsLockedOut(42, 15.4)
+            && !lockout.IsLockedOut(42, 15.5);
+        bool charKeyOk = SettingsStore.BuildCharacterKey("Thrane", "ClericA") == "Thrane_ClericA"
+            && SettingsStore.BuildCharacterKey("Thrane", "Self") is null;
+
+        var rotationSettings = new Settings
+        {
+            QuickHealPriority =
+            [
+                new QuickCastEntry(2, 1, 0x8001u, "Heal", 6.0, true),
+                new QuickCastEntry(0, 0, 0x8002u, "Cocoon", 12.0, true)
+            ]
+        };
+        rotationSettings.Validate();
+        var cdTracker = new QuickCastCooldownTracker();
+        cdTracker.RecordLocalUse(2, 1, 0x8001u, 6.0, 10.0);
+        bool rotationOk = rotationSettings.GetEffectiveQuickCastChain(isRaise: false).Length == 2
+            && !cdTracker.Evaluate(rotationSettings.QuickHealPriority[0], null, 100, 11.0).IsReady
+            && cdTracker.Evaluate(rotationSettings.QuickHealPriority[1], null, 100, 11.0).IsReady;
+
         var features = new SortedDictionary<string, object>
         {
             ["banner.primary-low"] = low.PrimaryText,
@@ -185,7 +229,16 @@ internal static class ContractSnapshot
             ["status-hud.party-alert-text"] = statusParty.Text,
             ["status-hud.off-text"] = statusOff.Text,
             ["status-hud.accepts-14"] = SettingsInput.TryStatusFontSize("14", out _),
-            ["status-hud.rejects-8"] = !SettingsInput.TryStatusFontSize("8", out _)
+            ["status-hud.rejects-8"] = !SettingsInput.TryStatusFontSize("8", out _),
+            ["triage.heal-block-and-undead-detect"] = paleMasterSnap.IsHealBlocked && paleMasterSnap.IsUndeadForm && !paleMasterSnap.IsActionableTarget,
+            ["triage.raise-ward-and-range-skip"] = actionableEval.AlertPlayerId == 13 && actionableEval.LowMemberCount == 1,
+            ["range.max-cast-range-default-meters"] = settings.MaxCastRangeMeters,
+            ["range.landblock-stride-160m"] = strideOk,
+            ["raise-lockout.burst-2-locks-4.5s"] = lockoutOk,
+            ["settings.per-character-key-sanitize"] = charKeyOk,
+            ["dh5.spell-did-defaults-zero"] = settings.QuickHealSpellDid == 0 && settings.QuickRaiseSpellDid == 0,
+            ["dh5.quick-cast-priority-rotation"] = rotationOk,
+            ["dh5.quick-cast-priority-max-entries"] = Settings.MaxQuickCastPriorityEntries
         };
 
         string fullPath = Path.GetFullPath(path);

@@ -1,23 +1,18 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Text.Json;
-using System.Text.Json.Serialization;
 
 namespace VoK.HealersHelper;
 
 // Portable file-backed IHealerEngineView used when the UI is opened before the
 // live game engine connects (e.g., character select or offline configuration).
-internal sealed class OfflineSettingsEngineView(string settingsFolder, Func<string, bool>? copyClipboard = null) : IHealerEngineView
+internal sealed class OfflineSettingsEngineView(
+    string settingsFolder,
+    Func<string, bool>? copyClipboard = null,
+    Action<string>? onWarning = null) : IHealerEngineView
 {
-    private static readonly JsonSerializerOptions Json = new()
-    {
-        WriteIndented = true,
-        PropertyNameCaseInsensitive = true,
-        Converters = { new JsonStringEnumConverter() }
-    };
-
     private Settings? _cached;
+    private SettingsStore? _store;
     private DateTime _cachedWriteUtc = DateTime.MinValue;
     private long _cachedLength = -1;
     private int _revision = 1;
@@ -143,6 +138,8 @@ internal sealed class OfflineSettingsEngineView(string settingsFolder, Func<stri
 
     public string GetRaidKeymapSummary() => TargetPolicy.EvaluateRaidKeymapReadiness(null).Summary;
 
+    private SettingsStore GetStore() => _store ??= new SettingsStore(SettingsFolder, onWarning);
+
     private Settings EnsureLoaded()
     {
         try
@@ -167,11 +164,20 @@ internal sealed class OfflineSettingsEngineView(string settingsFolder, Func<stri
                 return _cached;
             }
 
-            var loaded = JsonSerializer.Deserialize<Settings>(File.ReadAllText(ConfigPath), Json) ?? new Settings();
+            var loaded = GetStore().TryLoadExisting() ?? new Settings();
             loaded.Validate();
             _cached = loaded;
-            _cachedWriteUtc = info.LastWriteTimeUtc;
-            _cachedLength = info.Length;
+            info.Refresh();
+            if (info.Exists)
+            {
+                _cachedWriteUtc = info.LastWriteTimeUtc;
+                _cachedLength = info.Length;
+            }
+            else
+            {
+                _cachedWriteUtc = DateTime.MinValue;
+                _cachedLength = -1;
+            }
             _revision++;
             return _cached;
         }
@@ -188,7 +194,7 @@ internal sealed class OfflineSettingsEngineView(string settingsFolder, Func<stri
         _revision++;
         try
         {
-            var store = new SettingsStore(SettingsFolder);
+            var store = GetStore();
             store.Save(updated);
             var info = new FileInfo(store.ConfigPath);
             if (info.Exists)

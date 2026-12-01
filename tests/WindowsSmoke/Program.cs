@@ -209,6 +209,9 @@ internal static class Program
             object store = Activator.CreateInstance(storeType, folder)!;
 
             Set("_gate", new object());
+            engineType.GetField("_logLock", fields)?.SetValue(engine, new object());
+            if (engineType.GetField("_errorLogTimestamps", fields) is FieldInfo errTsField)
+                errTsField.SetValue(engine, Activator.CreateInstance(errTsField.FieldType));
             Set("_settings", settings);
             Set("_pluginEnabledFlag", true);
             Set("_store", store);

@@ -51,7 +51,7 @@ internal sealed class TargetRestoreTracker
             }
         }
 
-        if (prev is null || !prev.Connected || prev.IsTrulyDead)
+        if (prev is null || !prev.Connected || prev.IsTrulyDead || !prev.IsActionableTarget)
             return true;
 
         return !prev.IsDeadOrDown
@@ -225,7 +225,7 @@ internal sealed class TargetRestoreTracker
         for (int i = 0; i < watched.Count; i++)
         {
             var m = watched[i];
-            if (m.Id == 0 || !m.Connected || m.IsTrulyDead)
+            if (m.Id == 0 || !m.Connected || m.IsTrulyDead || !m.IsActionableTarget)
                 continue;
 
             if (m.IsDeadOrDown || (m.MaxHitPoints > 0 && m.EffectivePercent(settings.IncludeTempHpInThreshold) <= settings.HpThresholdPercent))

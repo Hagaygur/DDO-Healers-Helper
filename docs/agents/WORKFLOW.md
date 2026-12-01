@@ -18,7 +18,7 @@ Human counterpart: [Operations](../human/OPERATIONS.md). Detailed CI reference: 
 - `tests/ContractSnapshot.cs`: emits `dist/contracts.json` (`schema: 1`) after all C# assertions pass.
 - `ci/version.py` + `ci/test_version.py`: contract diff classification, `src/**/*.cs` + `src-dh5/**/*.cs` release gating, secret-hygiene tests, and `README.md` sync checks.
 - `build.ps1`: stamps both `src/` and `src-dh5/` versions (LF, UTF-8 without BOM), builds Release DH 4 + DH 5, signs/packages `dist/HealersHelper-<ver>-dh5-plugin.zip`, runs `HealersHelper.Tests`, and copies `dist/HealersHelper-<ver>-dh4-plugin.zip`.
-- `tests/WindowsSmoke/` & `tests/Dh5Smoke/`: DH 4 WinForms/DIB smoke suite and cross-platform DH 5 trust-gate/PE-token/async-hydration/ImGui-contract smoke suite.
+- `tests/WindowsSmoke/` & `tests/Dh5Smoke/`: DH 4 WinForms/DIB smoke suite (4 suites) and cross-platform DH 5 trust-gate/security-constraints/PE-token/batched-2-wave-hydration/range/ward/lockout/InvokeAction/per-char-persistence/ImGui-contract smoke suite.
 - `ci/package.py` + `ci/release.py`: validates both plugin ZIPs, builds `HealersHelper-<ver>-source.zip`, writes `dist/SHA256SUMS.txt`, and publishes both ZIPs.
 
 ## Archive & release rules

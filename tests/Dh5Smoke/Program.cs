@@ -4,6 +4,7 @@ using System.Formats.Asn1;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
+using System.Numerics;
 using System.Reflection;
 using System.Reflection.Metadata;
 using System.Reflection.PortableExecutable;
@@ -13,6 +14,7 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 
 internal static class Program
@@ -24,6 +26,10 @@ internal static class Program
     private const uint LifeStatePropertyId = 0x10000E0Cu;
     private const uint SoulStonePropertyId = 0x10001868u;
     private const uint IncapacitatedBonusPropertyId = 0x10008250u;
+    private const uint PositiveDamageVulnerabilityPropertyId = 0x10000B60u;
+    private const uint NegativeDamageVulnerabilityPropertyId = 0x10000B5Cu;
+    private const uint RepairDamageVulnerabilityPropertyId = 0x10001CDEu;
+    private const uint DeathIsResurrectWardedPropertyId = 0x1000CD04u;
 
     // Official DH 5 Issuer public keys (DungeonHelper.Common.Trust.IssuerKeys.All) for standalone verification.
     private static readonly string[] Dh5IssuerPublicKeyPems =
@@ -700,8 +706,17 @@ internal static class Program
             mock.Tank.IncapacitatedBonus = 300;
             mock.Wizard.HitPoints = -45;
             await (Task)tickOnce.Invoke(engine, null)!;
-            if (mock.LifeStateHydrationCount < 3 || mock.SoulStoneHydrationCount < 3 || mock.IncapBonusHydrationCount < 3)
-                throw new Exception($"Expected >= 3 UpdateProperties([0x10000E0C, 0x10001868, 0x10008250]) hydration calls, observed life={mock.LifeStateHydrationCount}, soul={mock.SoulStoneHydrationCount}, incap={mock.IncapBonusHydrationCount}");
+            if (mock.LifeStateHydrationCount < 3
+                || mock.SoulStoneHydrationCount < 3
+                || mock.IncapBonusHydrationCount < 3
+                || mock.PositiveMultHydrationCount < 3
+                || mock.NegativeMultHydrationCount < 3
+                || mock.RepairMultHydrationCount < 3
+                || mock.ResurrectWardedHydrationCount < 3)
+            {
+                throw new Exception(
+                    $"Expected >= 3 7-property UpdateProperties hydration calls, observed life={mock.LifeStateHydrationCount}, soul={mock.SoulStoneHydrationCount}, incap={mock.IncapBonusHydrationCount}, pos={mock.PositiveMultHydrationCount}, neg={mock.NegativeMultHydrationCount}, rep={mock.RepairMultHydrationCount}, ward={mock.ResurrectWardedHydrationCount}");
+            }
 
             object view1 = viewMethod.Invoke(engine, null)!;
             string primary1 = (string)view1.GetType().GetProperty("PrimaryText")!.GetValue(view1)!;
@@ -709,7 +724,14 @@ internal static class Program
             if (primary1 != "DOWN: Tank" || isSoul1)
                 throw new Exception($"Expected live Incapacitated Tank at -320 HP prioritized over Dead Soulstone, got '{primary1}' (IsSoulstone={isSoul1})");
 
-            // Scenario A2: Out-of-bubble cached HitPoints_IncapacitatedBonus (300 -> cutoff -310) & sticky confirmed-dead Wizard.
+            // Verify per-character profile file was automatically created on character detection!
+            string charProfilePath = Path.Combine(pluginFolder, "characters", "Argonnessen_HealerSelf.json");
+            if (!File.Exists(charProfilePath))
+                throw new Exception($"Expected per-character settings file at '{charProfilePath}'");
+
+            // Scenario A2: Out-of-bubble cached HitPoints_IncapacitatedBonus (300 -> cutoff -310) & sticky confirmed-dead Wizard
+            // (with /hh range off so out-of-bubble allies are not filtered by cast range).
+            await mock.InvokeChatCommandAsync("hh", "range off");
             mock.Tank.InEntityBubble = false;
             mock.Tank.HitPoints = -280; // > -310 -> still healable Incapacitated out of bubble!
             await (Task)tickOnce.Invoke(engine, null)!;
@@ -742,8 +764,9 @@ internal static class Program
             if (primary2 != "DEAD — RAISE Wizard" || !isSoul2)
                 throw new Exception($"Expected out-of-bubble sticky Dead Soulstone Wizard after Tank healed (with FallbackDeathHp=0), got '{primary2}' (IsSoulstone={isSoul2})");
             mock.Wizard.InEntityBubble = true;
+            await mock.InvokeChatCommandAsync("hh", "range 30");
 
-            Console.WriteLine($"PASS Async TickAsync 3-property hydration (0x10000E0C/0x10001868/0x10008250, {mock.LifeStateHydrationCount} calls), -320 HP live Incap, cached IncapBonus, and sticky out-of-bubble Dead");
+            Console.WriteLine($"PASS Async TickAsync 7-property hydration, -320 HP live Incap, cached IncapBonus, sticky out-of-bubble Dead, and per-char profile");
 
             // Scenario B: Party.OnMemberConnectionChanged disconnects Wizard -> alert clears!
             await mock.RaisePartyConnectionChangedAsync(mock.Wizard.Id, false);
@@ -774,7 +797,7 @@ internal static class Program
             }
             Console.WriteLine("PASS Targetless InvokeHotbar Quick-Heal (zero target loss)");
 
-            // Scenario D: /hh commands (hp, deathhp 350/off/-450, theme cannith/feywild/eberron, raid, mute, score, status) + JSON persistence
+            // Scenario D: /hh commands (hp, deathhp 350/off/-450, range, theme cannith/feywild, raid, mute, score, status) + debounced per-char JSON persistence
             await mock.InvokeChatCommandAsync("hh", "hp 65");
             await mock.InvokeChatCommandAsync("hh", "deathhp 350");
             if ((int)getSettingsMethod.Invoke(engine, null)!.GetType().GetProperty("FallbackDeathHp")!.GetValue(getSettingsMethod.Invoke(engine, null)!)! != -350)
@@ -789,21 +812,33 @@ internal static class Program
             await mock.InvokeChatCommandAsync("hh", "mute Tank");
             await mock.InvokeChatCommandAsync("hh", "status");
             await mock.InvokeChatCommandAsync("hh", "score");
-            if (mock.PrintedChatLines.Count < 10 || !mock.PrintedChatLines.Any(l => l.Contains("DeathHP=-450", StringComparison.Ordinal)))
-                throw new Exception($"Expected >= 10 Print() chat replies including DeathHP=-450 in /hh status, got {mock.PrintedChatLines.Count}");
+            if (mock.PrintedChatLines.Count < 10
+                || !mock.PrintedChatLines.Any(l => l.Contains("DeathHP=-450", StringComparison.Ordinal) && l.Contains("Scan=", StringComparison.Ordinal)))
+            {
+                throw new Exception($"Expected >= 10 Print() chat replies including DeathHP=-450 & Scan= in /hh status, got {mock.PrintedChatLines.Count}");
+            }
 
-            string persistedJson = File.ReadAllText(Path.Combine(pluginFolder, "healers-helper.json"));
-            using (var doc = JsonDocument.Parse(persistedJson))
+            // Wait past the 250ms debounce timer and verify per-character JSON & shared Theme sync!
+            await Task.Delay(400);
+            string persistedCharJson = File.ReadAllText(charProfilePath);
+            using (var doc = JsonDocument.Parse(persistedCharJson))
             {
                 if (doc.RootElement.GetProperty("HpThresholdPercent").GetInt32() != 65
                     || doc.RootElement.GetProperty("FallbackDeathHp").GetInt32() != -450
                     || doc.RootElement.GetProperty("Theme").GetString() != "FeywildTwilight"
                     || !doc.RootElement.GetProperty("RaidHudEnabled").GetBoolean())
                 {
-                    throw new Exception("DH 5 settings persistence via /hh commands did not write expected values");
+                    throw new Exception("DH 5 per-character settings persistence via /hh commands did not write expected values");
                 }
             }
-            Console.WriteLine("PASS /hh chat commands (incl. /hh deathhp), all 3 UiTheme switches, and healers-helper.json persistence");
+            string sharedJson = File.ReadAllText(Path.Combine(pluginFolder, "healers-helper.json"));
+            using (var sharedDoc = JsonDocument.Parse(sharedJson))
+            {
+                if (sharedDoc.RootElement.GetProperty("Theme").GetString() != "FeywildTwilight")
+                    throw new Exception("Shared healers-helper.json Theme did not sync with SaveForCharacter");
+            }
+            await mock.InvokeChatCommandAsync("hh", "mute clear");
+            Console.WriteLine("PASS /hh chat commands (incl. /hh deathhp & /hh range), 3 UiThemes, and debounced per-character JSON persistence");
 
             // Scenario E: SetHotkeyCaptureActive(true) suppresses live hotkey dispatch + deleted entity hydration guard
             MethodInfo setCaptureMethod = engineType.GetMethod("SetHotkeyCaptureActive", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!;
@@ -827,16 +862,671 @@ internal static class Program
                 throw new Exception($"Expected deleted Tank entity to skip UpdateProperties hydration (delta={mock.LifeStateHydrationCount - hydrationsBeforeDeleted})");
             Console.WriteLine("PASS SetHotkeyCaptureActive(true) suppression and deleted-entity UpdateProperties guard");
 
-            // Scenario F: ResetUi + Dispose cleanly unregisters /hh
+            // Scenario G: 12-member batched 2-wave hydration of all 7 property IDs + scan telemetry
+            mock.ResetHydrationCounters();
+            var raidActors = new List<MockActor>(11) { mock.Tank, mock.Wizard };
+            mock.Tank.HitPoints = 200;
+            mock.Tank.LifeStateValue = mock.LifeStateAlive;
+            mock.Wizard.HitPoints = 200;
+            mock.Wizard.LifeStateValue = mock.LifeStateAlive;
+            await mock.RaisePartyConnectionChangedAsync(mock.Wizard.Id, true);
+            for (int r = 1; r <= 9; r++)
+            {
+                raidActors.Add(new MockActor
+                {
+                    Id = 0x0200000000000100UL + (ulong)r,
+                    Name = $"Raider{r}",
+                    HitPoints = 300,
+                    MaxHitPoints = 300,
+                    LifeStateValue = mock.LifeStateAlive
+                });
+            }
+            mock.SetPartyMembers(raidActors);
+            mock.WaveDelayMs = 25;
+            await (Task)tickOnce.Invoke(engine, null)!;
+            mock.WaveDelayMs = 0;
+
+            int lastScanMembers = (int)engineType.GetProperty("LastScanMemberCount", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!.GetValue(engine)!;
+            double lastScanMs = (double)engineType.GetProperty("LastScanDurationMs", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!.GetValue(engine)!;
+            if (mock.MaxConcurrentGetEntity < 12 || mock.MaxConcurrentUpdateProperties < 12)
+                throw new Exception($"Expected concurrent 2-wave 12-member scan (MaxConcurrentGetEntity={mock.MaxConcurrentGetEntity}, MaxConcurrentUpdateProperties={mock.MaxConcurrentUpdateProperties})");
+            if (mock.LifeStateHydrationCount < 12
+                || mock.SoulStoneHydrationCount < 12
+                || mock.IncapBonusHydrationCount < 12
+                || mock.PositiveMultHydrationCount < 12
+                || mock.NegativeMultHydrationCount < 12
+                || mock.RepairMultHydrationCount < 12
+                || mock.ResurrectWardedHydrationCount < 12)
+            {
+                throw new Exception("Not all 7 properties were hydrated across all 12 raid members");
+            }
+            if (lastScanMembers != 12 || lastScanMs <= 0.0)
+                throw new Exception($"Expected scan telemetry for 12 members (>0ms), got count={lastScanMembers}, ms={lastScanMs:0.0}");
+            Console.WriteLine($"PASS 12-member batched 2-wave hydration of all 7 properties (concurrency Wave1={mock.MaxConcurrentGetEntity}, Wave2={mock.MaxConcurrentUpdateProperties}, {lastScanMs:0.0}ms)");
+
+            // Scenario H: Heal-blocked (0x10000B60=0f), raise-warded (0x1000CD04=1), and out-of-range (55m > 30m via 160f landblock math)
+            //             skipped in favor of in-range 20m ally with clear chat skip messages + InvokeAction spell mode!
+            mock.Self.Region = 1;
+            mock.Self.InstanceId = 42;
+            mock.Self.LandblockX = 10;
+            mock.Self.LandblockY = 10;
+            mock.Self.Position = new Vector3(150f, 0f, 0f); // World X = 1750m
+
+            var paleMaster = new MockActor
+            {
+                Id = 0x0200000000000201UL,
+                Name = "PaleMaster",
+                HitPoints = -5,
+                MaxHitPoints = 300,
+                LifeStateValue = mock.LifeStateIncap,
+                PositiveHealingMultiplier = 0.0f,
+                NegativeHealingMultiplier = 1.0f,
+                Region = 1,
+                InstanceId = 42,
+                LandblockX = 10,
+                LandblockY = 10,
+                Position = new Vector3(160f, 0f, 0f) // 10m away, heal-blocked!
+            };
+            var wardedDead = new MockActor
+            {
+                Id = 0x0200000000000202UL,
+                Name = "WardedDead",
+                HitPoints = -50,
+                MaxHitPoints = 300,
+                LifeStateValue = mock.LifeStateDead,
+                ResurrectWarded = 1,
+                Region = 1,
+                InstanceId = 42,
+                LandblockX = 10,
+                LandblockY = 10,
+                Position = new Vector3(155f, 0f, 0f) // 5m away, resurrect-warded!
+            };
+            var farTank = new MockActor
+            {
+                Id = 0x0200000000000203UL,
+                Name = "FarTank",
+                HitPoints = -20,
+                MaxHitPoints = 400,
+                LifeStateValue = mock.LifeStateIncap,
+                Region = 1,
+                InstanceId = 42,
+                LandblockX = 11,
+                LandblockY = 10,
+                Position = new Vector3(45f, 0f, 0f) // World X = 160*11 + 45 = 1805 -> 55m > 30m!
+            };
+            var nearAlly = new MockActor
+            {
+                Id = 0x0200000000000204UL,
+                Name = "NearAlly",
+                HitPoints = 75,
+                MaxHitPoints = 300,
+                LifeStateValue = mock.LifeStateAlive,
+                PositiveHealingMultiplier = 1.0f,
+                Region = 1,
+                InstanceId = 42,
+                LandblockX = 11,
+                LandblockY = 10,
+                Position = new Vector3(10f, 0f, 0f) // World X = 160*11 + 10 = 1770 -> 20m <= 30m!
+            };
+            mock.SetPartyMembers([paleMaster, wardedDead, farTank, nearAlly]);
+            await mock.InvokeChatCommandAsync("hh", "range 30");
+
+            // Switch Quick-Cast to direct InvokeAction spell mode (Hotbar=0, SpellDid>0)
+            const uint healSpellDid = 0x70012345u;
+            const uint raiseSpellDid = 0x70054321u;
+            object spellSettings = getSettingsMethod.Invoke(engine, null)!;
+            spellSettings.GetType().GetProperty("QuickHealHotbar")!.SetValue(spellSettings, 0);
+            spellSettings.GetType().GetProperty("QuickRaiseHotbar")!.SetValue(spellSettings, 0);
+            spellSettings.GetType().GetProperty("QuickHealSpellDid")!.SetValue(spellSettings, (int)healSpellDid);
+            spellSettings.GetType().GetProperty("QuickRaiseSpellDid")!.SetValue(spellSettings, (int)raiseSpellDid);
+            saveSettingsMethod.Invoke(engine, new[] { spellSettings });
+
+            await (Task)tickOnce.Invoke(engine, null)!;
+            object viewFiltered = viewMethod.Invoke(engine, null)!;
+            string filteredPrimary = (string)viewFiltered.GetType().GetProperty("PrimaryText")!.GetValue(viewFiltered)!;
+            if (!filteredPrimary.Contains("NearAlly", StringComparison.Ordinal))
+                throw new Exception($"Expected heal-blocked/warded/55m allies skipped in favor of 20m NearAlly, got '{filteredPrimary}'");
+
+            int chatBeforeSkipHeal = mock.PrintedChatLines.Count;
+            int selectBeforeInvokeAction = mock.SelectObjectCalls;
+            await mock.InvokeChatCommandAsync("hh", "heal");
+            if (mock.InvokeActionCalls.Count != 1
+                || mock.InvokeActionCalls[0].Did != healSpellDid
+                || mock.InvokeActionCalls[0].TargetId != nearAlly.Id
+                || mock.SelectObjectCalls != selectBeforeInvokeAction)
+            {
+                throw new Exception($"Expected InvokeAction(0x{healSpellDid:X}, {nearAlly.Id}) with 0 SelectObject calls");
+            }
+            var newChatLines = mock.PrintedChatLines.Skip(chatBeforeSkipHeal).ToList();
+            string combinedSkipChat = string.Join(" | ", newChatLines);
+            if (!combinedSkipChat.Contains("PaleMaster", StringComparison.Ordinal)
+                || !combinedSkipChat.Contains("WardedDead", StringComparison.Ordinal)
+                || !combinedSkipChat.Contains("FarTank", StringComparison.Ordinal)
+                || !combinedSkipChat.Contains("55", StringComparison.Ordinal))
+            {
+                throw new Exception($"Expected clear chat skip reasons for PaleMaster, WardedDead, and FarTank (55m), got: {combinedSkipChat}");
+            }
+
+            // Immediate /hh range update BEFORE next tick: FarTank (55m, Incap) must immediately become actionable!
+            mock.InvokeActionCalls.Clear();
+            await mock.InvokeChatCommandAsync("hh", "range 60");
+            await mock.InvokeChatCommandAsync("hh", "heal");
+            if (mock.InvokeActionCalls.Count != 1
+                || mock.InvokeActionCalls[0] != (healSpellDid, farTank.Id))
+            {
+                throw new Exception($"Expected immediate /hh range 60 -> /hh heal (without tick) to heal 55m FarTank, observed: {string.Join(", ", mock.InvokeActionCalls)}");
+            }
+            await mock.InvokeChatCommandAsync("hh", "range 30");
+            Console.WriteLine("PASS Range (55m>30m via 160f landblock math), immediate /hh range recompute, heal-block (0x10000B60=0f), raise-ward (0x1000CD04=1), chat skip messages, and InvokeAction spell mode");
+
+            // Scenario I: 2-attempt 1.2s raise lockout promotes 2nd soulstone to Banner & Quick-Cast + formats duration as :0.0s!
+            var deadOne = new MockActor
+            {
+                Id = 0x0200000000000301UL,
+                Name = "DeadOne",
+                HitPoints = -40,
+                MaxHitPoints = 300,
+                LifeStateValue = mock.LifeStateDead,
+                Region = 1,
+                InstanceId = 42,
+                LandblockX = 10,
+                LandblockY = 10,
+                Position = new Vector3(160f, 0f, 0f) // 10m away
+            };
+            var deadTwo = new MockActor
+            {
+                Id = 0x0200000000000302UL,
+                Name = "DeadTwo",
+                HitPoints = -40,
+                MaxHitPoints = 300,
+                LifeStateValue = mock.LifeStateDead,
+                Region = 1,
+                InstanceId = 42,
+                LandblockX = 10,
+                LandblockY = 10,
+                Position = new Vector3(162f, 0f, 0f) // 12m away
+            };
+            mock.SetPartyMembers([deadOne, deadTwo]);
+            await (Task)tickOnce.Invoke(engine, null)!;
+
+            mock.InvokeActionCalls.Clear();
+            await mock.InvokeChatCommandAsync("hh", "heal"); // Attempt 1 -> DeadOne
+            await mock.InvokeChatCommandAsync("hh", "heal"); // Attempt 2 within 1.2s -> DeadOne + triggers 4.5s lockout!
+            MethodInfo isRaiseLockedMethod = engineType.GetMethod("IsRaiseLockedOut", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!;
+            bool deadOneLocked = (bool)isRaiseLockedMethod.Invoke(engine, new object[] { deadOne.Id })!;
+            if (!deadOneLocked)
+                throw new Exception("Expected DeadOne to be raise-locked after 2 attempts within 1.2s");
+
+            // Center Alert Banner must immediately promote DeadTwo (and NOT stay stuck on locked DeadOne)!
+            object viewAfterLockout = viewMethod.Invoke(engine, null)!;
+            string lockedBannerPrimary = (string)viewAfterLockout.GetType().GetProperty("PrimaryText")!.GetValue(viewAfterLockout)!;
+            if (lockedBannerPrimary != "DEAD — RAISE DeadTwo")
+                throw new Exception($"Expected Center Alert Banner to promote DeadTwo when DeadOne is raise-locked, got '{lockedBannerPrimary}'");
+
+            // Direct QuickCastOnMember on locked DeadOne must report valid decimal seconds (e.g. "4.5s", never "51s" / "41s")!
+            MethodInfo getMembersMethod = engineType.GetMethod("GetMembers")!;
+            Array liveMembers = (Array)getMembersMethod.Invoke(engine, null)!;
+            object deadOneSnap = liveMembers.Cast<object>().Single(m => (ulong)m.GetType().GetProperty("Id")!.GetValue(m)! == deadOne.Id);
+            MethodInfo quickCastMemberMethod = engineType.GetMethod("QuickCastOnMember")!;
+            object?[] qcArgs = [deadOneSnap, null];
+            bool lockedCastOk = (bool)quickCastMemberMethod.Invoke(engine, qcArgs)!;
+            string lockedSummary = (string)(qcArgs[1] ?? "");
+            if (lockedCastOk
+                || !System.Text.RegularExpressions.Regex.IsMatch(lockedSummary, @"raise lockout [0-4]\.\ds"))
+            {
+                throw new Exception($"Expected decimal raise lockout duration ([0-4].Xs) on skipped DeadOne, got ok={lockedCastOk}, summary='{lockedSummary}'");
+            }
+
+            await mock.InvokeChatCommandAsync("hh", "heal"); // Attempt 3 -> advances to DeadTwo!
+            if (mock.InvokeActionCalls.Count != 3
+                || mock.InvokeActionCalls[0] != (raiseSpellDid, deadOne.Id)
+                || mock.InvokeActionCalls[1] != (raiseSpellDid, deadOne.Id)
+                || mock.InvokeActionCalls[2] != (raiseSpellDid, deadTwo.Id))
+            {
+                throw new Exception($"Expected 2-attempt raise lockout on DeadOne then advance to DeadTwo, observed: {string.Join(", ", mock.InvokeActionCalls)}");
+            }
+            Console.WriteLine($"PASS 2-attempt 1.2s raise lockout promotes DeadTwo to banner & Quick-Cast, with :0.0s lockout format ('{lockedSummary}')");
+
+            // Scenario I2: Verify UI ApplySpellDidToDraft auto-zeros hotbar when setting positive Spell DID
+            Type uiType = pluginAsm.GetType("VoK.HealersHelper.Dh5HealersHelperUi")!;
+            MethodInfo applySpellDid = uiType.GetMethod("ApplySpellDidToDraft", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)!;
+            object draftSettings = getSettingsMethod.Invoke(engine, null)!;
+            draftSettings.GetType().GetProperty("QuickHealHotbar")!.SetValue(draftSettings, 3);
+            draftSettings.GetType().GetProperty("QuickRaiseHotbar")!.SetValue(draftSettings, 4);
+            applySpellDid.Invoke(null, new object[] { draftSettings, false, (int)healSpellDid });
+            applySpellDid.Invoke(null, new object[] { draftSettings, true, (int)raiseSpellDid });
+            if ((int)draftSettings.GetType().GetProperty("QuickHealHotbar")!.GetValue(draftSettings)! != 0
+                || (int)draftSettings.GetType().GetProperty("QuickRaiseHotbar")!.GetValue(draftSettings)! != 0)
+            {
+                throw new Exception("ApplySpellDidToDraft did not auto-zero QuickHealHotbar/QuickRaiseHotbar when setting positive Spell DIDs");
+            }
+            Console.WriteLine("PASS UI ApplySpellDidToDraft auto-zeros Hotbar when positive Spell DID is entered/picked");
+
+            // Scenario K: Priority Cooldown Quick-Cast Rotation (single Wave 2 self hydration, server CD skip,
+            //             OnHotbarUsage local CD skip, 0-charge skip, InvokeHotbar==false immediate fallthrough,
+            //             all-on-cooldown message, and lock-free GetQuickCastReadinessSnapshot badges!)
+            Type qcEntryType = pluginAsm.GetType("VoK.HealersHelper.QuickCastEntry")!;
+            const uint healDid1 = 0x71000001u;
+            const uint renewalDid2 = 0x71000002u;
+            const uint cureDid3 = 0x71000003u;
+            const uint timerProp1 = 0x20000001u;
+            const uint chargeProp2 = 0x20000010u;
+
+            mock.RegisterWeenie(healDid1, "Heal", new Dictionary<uint, object>
+            {
+                [0x10001AE6u] = true,       // Action_IsActive
+                [0x10003BE4u] = 35,         // Action_SpCost
+                [0x10001DCBu] = 6.0,        // Action_CooldownDuration1
+                [0x10001DCAu] = timerProp1  // Action_CooldownTimer1 (PropertyID!)
+            });
+            mock.RegisterWeenie(renewalDid2, "Renewal", new Dictionary<uint, object>
+            {
+                [0x10001AE6u] = true,
+                [0x10003BE4u] = 10,
+                [0x10001DCBu] = 3.0,
+                [0x100041BDu] = chargeProp2 // Action_PropertyRequiredToBeNonZero (PropertyID!)
+            });
+            mock.RegisterWeenie(cureDid3, "Cure Critical Wounds", new Dictionary<uint, object>
+            {
+                [0x10001AE6u] = true,
+                [0x10003BE4u] = 25,
+                [0x10001DCBu] = 2.0
+            });
+            mock.HotbarSlots.Clear();
+            mock.HotbarSlots.Add(new MockHotbarSlot(Bar0: 1, Slot0: 0, RefDid: healDid1, ItemIid: 0, ShortcutType: 1)); // Bar 2 Slot 1 -> Heal
+            mock.HotbarSlots.Add(new MockHotbarSlot(Bar0: 1, Slot0: 2, RefDid: cureDid3, ItemIid: 0, ShortcutType: 1)); // Bar 2 Slot 3 -> Cure Critical
+            mock.HotbarSlots.Add(new MockHotbarSlot(Bar0: 1, Slot0: 9, RefDid: 0, ItemIid: 0, ShortcutType: 18));       // Weapon set (must be ignored)
+
+            var injuredAlly = new MockActor
+            {
+                Id = 0x0200000000000401UL,
+                Name = "RotationTarget",
+                HitPoints = 40,
+                MaxHitPoints = 400,
+                LifeStateValue = mock.LifeStateAlive,
+                PositiveHealingMultiplier = 1.0f,
+                Region = 1,
+                InstanceId = 42,
+                LandblockX = 10,
+                LandblockY = 10,
+                Position = new Vector3(155f, 0f, 0f)
+            };
+            mock.SetPartyMembers([injuredAlly]);
+
+            Array healRotation = Array.CreateInstance(qcEntryType, 3);
+            healRotation.SetValue(Activator.CreateInstance(qcEntryType, 2, 1, 0u, "Heal", 0.0, true), 0);          // #1 Hotbar B2S1 (resolved via GetHotbarMap -> healDid1!)
+            healRotation.SetValue(Activator.CreateInstance(qcEntryType, 0, 0, renewalDid2, "Renewal", 0.0, true), 1); // #2 Direct Action (with charge prop)
+            healRotation.SetValue(Activator.CreateInstance(qcEntryType, 2, 3, 0u, "Cure Critical", 0.0, true), 2); // #3 Hotbar B2S3
+
+            object rotSettings = getSettingsMethod.Invoke(engine, null)!;
+            rotSettings.GetType().GetProperty("QuickHealPriority")!.SetValue(rotSettings, healRotation);
+            saveSettingsMethod.Invoke(engine, new[] { rotSettings });
+
+            // Populate hotbar map via ScanBuildAbilitiesAsync or tick refresh (force hotbar refresh by running a scan)
+            MethodInfo scanBuildMethod = engineType.GetMethod("ScanBuildAbilitiesAsync", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!;
+            _ = await (Task<object?>)InvokeGenericTaskAsObjectAsync(scanBuildMethod, engine);
+
+            // Set #1 on 5s server cooldown, #2 has 3 charges -> single Wave 2 UpdateProperties on Self must hydrate 7 standard + timerProp1 + chargeProp2!
+            mock.ServerTimestamp = 1000.0;
+            mock.Self.DoubleProps[timerProp1] = 1005.0;
+            mock.Self.IntProps[chargeProp2] = 3;
+            mock.SelfUpdatePropertiesCalls.Clear();
+            await (Task)tickOnce.Invoke(engine, null)!;
+
+            if (mock.SelfUpdatePropertiesCalls.Count != 1
+                || !mock.SelfUpdatePropertiesCalls[0].Contains(LifeStatePropertyId)
+                || !mock.SelfUpdatePropertiesCalls[0].Contains(timerProp1)
+                || !mock.SelfUpdatePropertiesCalls[0].Contains(chargeProp2))
+            {
+                throw new Exception($"Expected single Wave 2 UpdateProperties on Self hydrating 7 standard + timerProp1 + chargeProp2, calls={mock.SelfUpdatePropertiesCalls.Count}");
+            }
+
+            // Trigger /hh heal -> skips #1 (server CD) and invokes #2 (Renewal via InvokeAction)!
+            mock.InvokeHotbarCalls.Clear();
+            mock.InvokeActionCalls.Clear();
+            await mock.InvokeChatCommandAsync("hh", "heal");
+            if (mock.InvokeActionCalls.Count != 1 || mock.InvokeActionCalls[0] != (renewalDid2, injuredAlly.Id) || mock.InvokeHotbarCalls.Count != 0)
+                throw new Exception($"Expected server-CD skip #1 -> #2 InvokeAction(Renewal), got actions={mock.InvokeActionCalls.Count}, hotbars={mock.InvokeHotbarCalls.Count}");
+
+            // Verify lock-free GetQuickCastReadinessSnapshot reports #1 OnCooldown and #2 OnCooldown (local 3s CD after cast).
+            MethodInfo getReadinessMethod = engineType.GetMethod("GetQuickCastReadinessSnapshot", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!;
+            object readinessSnap = getReadinessMethod.Invoke(engine, null)!;
+            Array healReadinessArr = (Array)readinessSnap.GetType().GetProperty("HealReadiness")!.GetValue(readinessSnap)!;
+            string r0State = healReadinessArr.GetValue(0)!.GetType().GetProperty("State")!.GetValue(healReadinessArr.GetValue(0))!.ToString()!;
+            string r1State = healReadinessArr.GetValue(1)!.GetType().GetProperty("State")!.GetValue(healReadinessArr.GetValue(1))!.ToString()!;
+            string r2State = healReadinessArr.GetValue(2)!.GetType().GetProperty("State")!.GetValue(healReadinessArr.GetValue(2))!.ToString()!;
+            if (r0State != "OnCooldown" || r1State != "OnCooldown" || r2State != "Ready")
+                throw new Exception($"Expected readiness states [OnCooldown, OnCooldown, Ready], got [{r0State}, {r1State}, {r2State}]");
+
+            // Clear #1 server CD, fire manual OnHotbarUsage(B2S1) -> local CD; set #2 to 0 charges -> /hh heal must skip #1 & #2 and cast #3 (B2S3)!
+            mock.Self.DoubleProps[timerProp1] = 0.0;
+            mock.Self.IntProps[chargeProp2] = 0;
+            await (Task)tickOnce.Invoke(engine, null)!;
+            await mock.RaiseHotbarUsageAsync(bar0: 1, slot0: 0, refDid: healDid1);
+
+            mock.InvokeHotbarCalls.Clear();
+            mock.InvokeActionCalls.Clear();
+            await mock.InvokeChatCommandAsync("hh", "heal");
+            if (mock.InvokeHotbarCalls.Count != 1 || mock.InvokeHotbarCalls[0] != (1u, 2u, injuredAlly.Id))
+                throw new Exception($"Expected OnHotbarUsage local CD on #1 + 0-charge on #2 to cast #3 (Bar 2 Slot 3), got {string.Join(", ", mock.InvokeHotbarCalls)}");
+
+            // Now all 3 are unavailable (#1 local CD, #2 0 CHG, #3 local CD) -> /hh heal must report unavailable cleanly!
+            int chatBeforeAllCd = mock.PrintedChatLines.Count;
+            await mock.InvokeChatCommandAsync("hh", "heal");
+            string allCdChat = string.Join(" | ", mock.PrintedChatLines.Skip(chatBeforeAllCd));
+            if (!allCdChat.Contains("unavailable", StringComparison.OrdinalIgnoreCase)
+                || !allCdChat.Contains("0 CHG", StringComparison.Ordinal))
+            {
+                throw new Exception($"Expected descriptive all-unavailable chat message with 0 CHG, got: {allCdChat}");
+            }
+
+            // Test InvokeHotbar == false immediate fallthrough in the SAME press!
+            Array fallthroughRot = Array.CreateInstance(qcEntryType, 2);
+            fallthroughRot.SetValue(Activator.CreateInstance(qcEntryType, 5, 1, 0u, "DeclinedSlot", 0.0, true), 0);
+            fallthroughRot.SetValue(Activator.CreateInstance(qcEntryType, 5, 2, 0u, "BackupHeal", 0.0, true), 1);
+            object ftSettings = getSettingsMethod.Invoke(engine, null)!;
+            ftSettings.GetType().GetProperty("QuickHealPriority")!.SetValue(ftSettings, fallthroughRot);
+            saveSettingsMethod.Invoke(engine, new[] { ftSettings });
+
+            mock.InvokeHotbarCalls.Clear();
+            mock.InvokeHotbarReturnOverride = (bar0, slot0, _) => !(bar0 == 4 && slot0 == 0); // Bar 5 Slot 1 declines!
+            await mock.InvokeChatCommandAsync("hh", "heal");
+            mock.InvokeHotbarReturnOverride = null;
+            if (mock.InvokeHotbarCalls.Count != 2
+                || mock.InvokeHotbarCalls[0] != (4u, 0u, injuredAlly.Id)
+                || mock.InvokeHotbarCalls[1] != (4u, 1u, injuredAlly.Id))
+            {
+                throw new Exception($"Expected InvokeHotbar==false on #1 to immediately fall through to #2 in same press, got: {string.Join(", ", mock.InvokeHotbarCalls)}");
+            }
+            Console.WriteLine("PASS Priority Cooldown Rotation: single Wave 2 self hydration, server CD, OnHotbarUsage local CD, 0-charge, InvokeHotbar==false fallthrough, & all-unavailable chat");
+
+            // Scenario L: Async Build & Hotbar Ability Scanner (Hotbars + Spellbooks + Enhancements/Destinies + Feats) + 250-skill search filter + UI AddQuickCastEntryToDraft
+            const uint harmSpellDid = 0x72000001u;
+            const uint cocoonCellDid = 0x72000010u;
+            const uint cocoonFeatDid = 0x72000011u;
+            const uint cocoonActionDid = 0x72000012u;
+            const uint passiveEnhDid = 0x72000019u;
+            const uint lohFeatDid = 0x72000020u;
+            const uint lohActionDid = 0x72000021u;
+            const uint passiveFeatDid = 0x72000029u;
+
+            mock.RegisterWeenie(harmSpellDid, "Harm", new Dictionary<uint, object>
+            {
+                [0x10001AE6u] = true,
+                [0x1000275Cu] = true, // Action_IsHarmful!
+                [0x10003BE4u] = 35
+            });
+            mock.RegisterWeenie(cocoonCellDid, "Rejuvenation Cocoon Cell", new Dictionary<uint, object>
+            {
+                [0x10005CFDu] = cocoonFeatDid // EnhancementCell -> Feat
+            });
+            mock.RegisterWeenie(cocoonFeatDid, "Rejuvenation Cocoon", new Dictionary<uint, object>
+            {
+                [0x10001AE9u] = cocoonActionDid // Feat -> executable Action DID
+            });
+            mock.RegisterWeenie(cocoonActionDid, "Rejuvenation Cocoon", new Dictionary<uint, object>
+            {
+                [0x10001AE6u] = true,
+                [0x10003BE4u] = 12,
+                [0x10001DCBu] = 12.0
+            });
+            mock.RegisterWeenie(passiveEnhDid, "+2 Constitution", new Dictionary<uint, object>()); // Passive: must be skipped!
+
+            mock.RegisterWeenie(lohFeatDid, "Lay on Hands", new Dictionary<uint, object>
+            {
+                [0x10001AE9u] = lohActionDid
+            });
+            mock.RegisterWeenie(lohActionDid, "Lay on Hands", new Dictionary<uint, object>
+            {
+                [0x10001AE6u] = true,
+                [0x10001DCBu] = 3.0
+            });
+            mock.RegisterWeenie(passiveFeatDid, "Toughness", new Dictionary<uint, object>()); // Passive feat: must be skipped!
+
+            mock.PreparedSpellDids.Clear();
+            mock.PreparedSpellDids.Add(healDid1);
+            mock.PreparedSpellDids.Add(harmSpellDid);
+            mock.DestinyTrees.Clear();
+            mock.DestinyTrees.Add(("Exalted Angel", [cocoonCellDid, passiveEnhDid]));
+            mock.CharacterBuildFeatDids.Clear();
+            mock.CharacterBuildFeatDids.Add(lohFeatDid);
+            mock.CharacterBuildFeatDids.Add(passiveFeatDid);
+
+            Array scanned = (Array)(await InvokeGenericTaskAsObjectAsync(scanBuildMethod, engine))!;
+            var scannedList = scanned.Cast<object>().ToList();
+            bool hasHotbarHeal = scannedList.Any(e => (int)e.GetType().GetProperty("Hotbar")!.GetValue(e)! == 2 && (int)e.GetType().GetProperty("Slot")!.GetValue(e)! == 1);
+            bool hasSpellHarm = scannedList.Any(e => (uint)e.GetType().GetProperty("ActionDid")!.GetValue(e)! == harmSpellDid && (bool)e.GetType().GetProperty("IsHarmful")!.GetValue(e)!);
+            bool hasCocoonResolved = scannedList.Any(e => (uint)e.GetType().GetProperty("ActionDid")!.GetValue(e)! == cocoonActionDid && (string)e.GetType().GetProperty("SourceLabel")!.GetValue(e)! == "Exalted Angel");
+            bool hasLohResolved = scannedList.Any(e => (uint)e.GetType().GetProperty("ActionDid")!.GetValue(e)! == lohActionDid);
+            bool hasPassive = scannedList.Any(e => (uint)e.GetType().GetProperty("ActionDid")!.GetValue(e)! is passiveEnhDid or passiveFeatDid);
+            if (!hasHotbarHeal || !hasSpellHarm || !hasCocoonResolved || !hasLohResolved || hasPassive)
+            {
+                throw new Exception($"ScanBuildAbilitiesAsync mismatch: hotbar={hasHotbarHeal}, harm={hasSpellHarm}, cocoon={hasCocoonResolved}, loh={hasLohResolved}, passive={hasPassive}, total={scannedList.Count}");
+            }
+
+            // Test FilterBuildAbilities on 250+ skills (nonHarmfulOnly=true must exclude Harm and find Rejuvenation Cocoon!)
+            Type abilityEntryType = engineType.GetNestedType("BuildAbilityEntry", BindingFlags.NonPublic | BindingFlags.Public)!;
+            Type abilityCatType = engineType.GetNestedType("BuildAbilityCategory", BindingFlags.NonPublic | BindingFlags.Public)!;
+            object catSpell = Enum.Parse(abilityCatType, "Spell");
+            Array bigPool = Array.CreateInstance(abilityEntryType, scannedList.Count + 250);
+            for (int i = 0; i < scannedList.Count; i++) bigPool.SetValue(scannedList[i], i);
+            for (int i = 0; i < 250; i++)
+            {
+                string synthName = $"Synthetic Ability {i}";
+                object synth = Activator.CreateInstance(
+                    abilityEntryType,
+                    catSpell, synthName, "Spellbook", 0, 0, (uint)(0x79000000 + i), 6.0, 15, i % 3 == 0, false,
+                    $"{synthName} spellbook 0x{0x79000000 + i:x}".ToLowerInvariant())!;
+                bigPool.SetValue(synth, scannedList.Count + i);
+            }
+            MethodInfo filterMethod = engineType.GetMethod("FilterBuildAbilities", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)!;
+            Array cocoonMatches = (Array)filterMethod.Invoke(null, new object[] { bigPool, "cocoon angel", 0, true })!;
+            Array harmNonHarmful = (Array)filterMethod.Invoke(null, new object[] { bigPool, "harm", 0, true })!;
+            Array harmAll = (Array)filterMethod.Invoke(null, new object[] { bigPool, "harm", 0, false })!;
+            if (cocoonMatches.Length != 1 || harmNonHarmful.Length != 0 || harmAll.Length != 1)
+                throw new Exception($"FilterBuildAbilities 250+ skill filter failed: cocoon={cocoonMatches.Length}, harmFiltered={harmNonHarmful.Length}, harmAll={harmAll.Length}");
+
+            // Verify UI AddQuickCastEntryToDraft deduplication & cap.
+            MethodInfo addQcMethod = uiType.GetMethod("AddQuickCastEntryToDraft", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)!;
+            object uiDraft = getSettingsMethod.Invoke(engine, null)!;
+            uiDraft.GetType().GetProperty("QuickHealPriority")!.SetValue(uiDraft, Array.CreateInstance(qcEntryType, 0));
+            object cocoonQc = Activator.CreateInstance(qcEntryType, 0, 0, cocoonActionDid, "Rejuvenation Cocoon", 0.0, true)!;
+            object?[] addArgs1 = [uiDraft, false, cocoonQc, null];
+            object?[] addArgs2 = [uiDraft, false, cocoonQc, null];
+            bool added1 = (bool)addQcMethod.Invoke(null, addArgs1)!;
+            bool addedDup = (bool)addQcMethod.Invoke(null, addArgs2)!;
+            if (!added1 || addedDup)
+                throw new Exception($"AddQuickCastEntryToDraft expected added1=true, addedDup=false; got {added1}/{addedDup}");
+            Console.WriteLine($"PASS Async Build & Hotbar Ability Scanner (4 sources, Enhancement->Action DID, passive skip), 250+ skill filter, & UI draft helper");
+
+            // Scenario M: Round-2 Carbon High audit (#174) regression checks (Bugs #1-#4):
+            //   #1: 0x10002253 Feat_Activation_Feat__m_eCounterName (Lay On Hands 0x70000558 -> 0x1000224A)
+            //   #2: Spell_Master 0x100011CB keeps castable selector DID + GRS trained feat 0x100025BE/0x10002125 + selfEntity.InstanceProperties
+            //   #3: _actionMetaCache recovers cleanly after initial null GetWeenieProperties
+            //   #4: Character swap clears scanned abilities & direct CharA -> blank-name CharB isolates CharA profile!
+            const uint paladinLohDid = 0x70000558u;
+            const uint paladinLohCounterProp = 0x1000224Au;
+            mock.RegisterWeenie(paladinLohDid, "Lay On Hands", new Dictionary<uint, object>
+            {
+                [0x10001AE6u] = true,
+                [0x10002253u] = paladinLohCounterProp, // Feat_Activation_Feat__m_eCounterName
+                [0x100041BDu] = 0u                     // 0x0 in real client_gamelogic.dat!
+            });
+            Array lohRot = Array.CreateInstance(qcEntryType, 2);
+            lohRot.SetValue(Activator.CreateInstance(qcEntryType, 0, 0, paladinLohDid, "Lay On Hands", 0.0, true), 0);
+            lohRot.SetValue(Activator.CreateInstance(qcEntryType, 3, 4, 0u, "Backup Cure", 0.0, true), 1);
+            object lohSettings = getSettingsMethod.Invoke(engine, null)!;
+            lohSettings.GetType().GetProperty("QuickHealPriority")!.SetValue(lohSettings, lohRot);
+            saveSettingsMethod.Invoke(engine, new[] { lohSettings });
+
+            mock.Self.IntProps[paladinLohCounterProp] = 2;
+            mock.SelfUpdatePropertiesCalls.Clear();
+            await (Task)tickOnce.Invoke(engine, null)!;
+            if (mock.SelfUpdatePropertiesCalls.Count != 1 || !mock.SelfUpdatePropertiesCalls[0].Contains(paladinLohCounterProp))
+                throw new Exception("Bug #1 regression: Wave 2 self hydration did not include 0x1000224A from 0x10002253");
+
+            object lohReadySnap = getReadinessMethod.Invoke(engine, null)!;
+            Array lohReadinessArr = (Array)lohReadySnap.GetType().GetProperty("HealReadiness")!.GetValue(lohReadySnap)!;
+            string lohBadge2 = (string)lohReadinessArr.GetValue(0)!.GetType().GetMethod("FormatBadge")!.Invoke(lohReadinessArr.GetValue(0), null)!;
+            if (lohBadge2 != "READY (2)")
+                throw new Exception($"Bug #1 regression: expected Lay On Hands badge 'READY (2)', got '{lohBadge2}'");
+
+            mock.Self.IntProps[paladinLohCounterProp] = 0;
+            await (Task)tickOnce.Invoke(engine, null)!;
+            mock.InvokeHotbarCalls.Clear();
+            mock.InvokeActionCalls.Clear();
+            await mock.InvokeChatCommandAsync("hh", "heal");
+            if (mock.InvokeActionCalls.Count != 0 || mock.InvokeHotbarCalls.Count != 1 || mock.InvokeHotbarCalls[0] != (2u, 3u, injuredAlly.Id))
+                throw new Exception("Bug #1 regression: 0-charge Lay On Hands (0x10002253) did not skip to #2 Backup Cure");
+
+            // Bug #2: Spell_Master keeps castable selector DID + GRS trained feat 0x100025BE/0x10002125 + InstanceProperties granted feat
+            const uint enhSlaCellDid = 0x72000030u;
+            const uint enhSlaFeatDid = 0x72000031u;
+            const uint slaSelectorDid = 0x70000313u;
+            const uint spellMasterDid = 0x700006B5u;
+            const uint grsFeatDid = 0x72000040u;
+            const uint grsActionDid = 0x72000041u;
+            const uint instFeatDid = 0x72000042u;
+            const uint instActionDid = 0x72000043u;
+
+            mock.RegisterWeenie(enhSlaCellDid, "Heal SLA Cell", new Dictionary<uint, object> { [0x10005CFDu] = enhSlaFeatDid });
+            mock.RegisterWeenie(enhSlaFeatDid, "Heal SLA Feat", new Dictionary<uint, object> { [0x10001AE9u] = slaSelectorDid });
+            mock.RegisterWeenie(slaSelectorDid, "Heal SLA", new Dictionary<uint, object> { [0x100011CBu] = spellMasterDid });
+            mock.RegisterWeenie(spellMasterDid, "Heal Master", new Dictionary<uint, object>
+            {
+                [0x10001AE6u] = true,
+                [0x10003BE4u] = 40,
+                [0x10001DCBu] = 5.0
+            });
+            mock.RegisterWeenie(grsFeatDid, "Unyielding Sovereignty", new Dictionary<uint, object> { [0x10001AE9u] = grsActionDid });
+            mock.RegisterWeenie(grsActionDid, "Unyielding Sovereignty", new Dictionary<uint, object> { [0x10001AE6u] = true, [0x10001DCBu] = 120.0 });
+            mock.RegisterWeenie(instFeatDid, "Instance Heal Feat", new Dictionary<uint, object> { [0x10001AE9u] = instActionDid });
+            mock.RegisterWeenie(instActionDid, "Instance Heal Feat", new Dictionary<uint, object> { [0x10001AE6u] = true, [0x10001DCBu] = 15.0 });
+
+            MethodInfo resolveMetaMethod = engineType.GetMethod("ResolveActionMetadata", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!;
+            object slaMeta = resolveMetaMethod.Invoke(engine, new object[] { enhSlaCellDid })!;
+            uint resolvedSlaDid = (uint)slaMeta.GetType().GetProperty("ResolvedActionDid")!.GetValue(slaMeta)!;
+            int resolvedSlaSp = (int)slaMeta.GetType().GetProperty("SpCost")!.GetValue(slaMeta)!;
+            if (resolvedSlaDid != slaSelectorDid || resolvedSlaSp != 40)
+                throw new Exception($"Bug #2 regression: Spell_Master overwrote castable selector DID (expected 0x{slaSelectorDid:X}/40SP, got 0x{resolvedSlaDid:X}/{resolvedSlaSp}SP)");
+
+            mock.DestinyTrees.Add(("Radiant Servant", [enhSlaCellDid]));
+            mock.GrsTrainedFeatDids.Add(grsFeatDid);
+            mock.Self.InstanceGrantedFeatDids.Add(instFeatDid);
+            Array scannedBug2 = (Array)(await InvokeGenericTaskAsObjectAsync(scanBuildMethod, engine))!;
+            var scannedBug2List = scannedBug2.Cast<object>().ToList();
+            bool foundSelector = scannedBug2List.Any(e => (uint)e.GetType().GetProperty("ActionDid")!.GetValue(e)! == slaSelectorDid);
+            bool foundMaster = scannedBug2List.Any(e => (uint)e.GetType().GetProperty("ActionDid")!.GetValue(e)! == spellMasterDid);
+            bool foundGrs = scannedBug2List.Any(e => (uint)e.GetType().GetProperty("ActionDid")!.GetValue(e)! == grsActionDid);
+            bool foundInst = scannedBug2List.Any(e => (uint)e.GetType().GetProperty("ActionDid")!.GetValue(e)! == instActionDid);
+            if (!foundSelector || foundMaster || !foundGrs || !foundInst)
+                throw new Exception($"Bug #2 regression: selector={foundSelector}, master={foundMaster}, grs={foundGrs}, inst={foundInst}");
+
+            // Bug #3: _actionMetaCache recovers cleanly after initial null GetWeenieProperties
+            const uint delayedDid = 0x73000001u;
+            object missingMeta = resolveMetaMethod.Invoke(engine, new object[] { delayedDid })!;
+            if (!string.IsNullOrEmpty((string)missingMeta.GetType().GetProperty("Name")!.GetValue(missingMeta)!))
+                throw new Exception("Bug #3 setup: expected empty Name for unregistered DID");
+            mock.RegisterWeenie(delayedDid, "DelayedDatHeal", new Dictionary<uint, object>
+            {
+                [0x10001AE6u] = true,
+                [0x10003BE4u] = 25,
+                [0x10001DCBu] = 8.0
+            });
+            object recoveredMeta = resolveMetaMethod.Invoke(engine, new object[] { delayedDid })!;
+            string recoveredName = (string)recoveredMeta.GetType().GetProperty("Name")!.GetValue(recoveredMeta)!;
+            double recoveredCd = (double)recoveredMeta.GetType().GetProperty("BaseCooldownSeconds")!.GetValue(recoveredMeta)!;
+            if (recoveredName != "DelayedDatHeal" || Math.Abs(recoveredCd - 8.0) > 0.01)
+                throw new Exception($"Bug #3 regression: _actionMetaCache poisoned by null weenie (got '{recoveredName}', cd={recoveredCd})");
+
+            // Bug #4: Character swap clears scanned abilities & direct CharA -> blank-name CharB isolates CharA profile!
+            MethodInfo triggerScanMethod = engineType.GetMethod("TriggerBuildAbilityScan", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!;
+            MethodInfo getScannedMethod = engineType.GetMethod("GetScannedBuildAbilities", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!;
+            triggerScanMethod.Invoke(engine, null);
+            for (int w = 0; w < 30 && ((Array)getScannedMethod.Invoke(engine, null)!).Length == 0; w++)
+                await Task.Delay(20);
+            if (((Array)getScannedMethod.Invoke(engine, null)!).Length == 0)
+                throw new Exception("Bug #4 setup: TriggerBuildAbilityScan did not populate scanned abilities");
+
+            await mock.InvokeChatCommandAsync("hh", "hp 66");
+            var blankCharB = new MockActor
+            {
+                Id = 0x0200000000000099UL,
+                Name = "", // Simulates first-frame unresolved name ("Self" -> targetCharKey == null)
+                HitPoints = 300,
+                MaxHitPoints = 300,
+                LifeStateValue = mock.LifeStateAlive
+            };
+            mock.SetActiveSelf(blankCharB);
+            await (Task)tickOnce.Invoke(engine, null)!;
+            int scannedAfterSwap = ((Array)getScannedMethod.Invoke(engine, null)!).Length;
+            string? keyAfterDirectSwap = (string?)engineType.GetProperty("ActiveCharacterKey", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!.GetValue(engine);
+            if (scannedAfterSwap != 0 || keyAfterDirectSwap is not null)
+                throw new Exception($"Bug #4 regression: direct CharA->blank CharB swap must clear abilities (count={scannedAfterSwap}) and ActiveCharacterKey ({keyAfterDirectSwap})");
+
+            await mock.InvokeChatCommandAsync("hh", "hp 81");
+            await Task.Delay(350);
+            using (var charADocAfterDirectSwap = JsonDocument.Parse(File.ReadAllText(charProfilePath)))
+            {
+                if (charADocAfterDirectSwap.RootElement.GetProperty("HpThresholdPercent").GetInt32() != 66)
+                    throw new Exception("Bug #4 regression: blank-name CharB contaminated CharA's per-character profile!");
+            }
+            // Restore HealerSelf for Scenario J logout/dispose verification.
+            mock.SetActiveSelf(mock.Self);
+            await (Task)tickOnce.Invoke(engine, null)!;
+            Console.WriteLine("PASS Round-2 Audit Regressions (#1 0x10002253 LOH charges, #2 Spell_Master+GRS+InstanceProps, #3 cache recovery, #4 char-swap isolation)");
+
+            // Scenario J: Logout reloads shared healers-helper.json (preventing character-profile contamination),
+            //             then re-login + immediate debounced save flush on Dispose()!
+            await mock.InvokeChatCommandAsync("hh", "hp 73");
+            mock.LoggedIn = false;
+            await (Task)tickOnce.Invoke(engine, null)!;
+            string? keyWhileLoggedOut = (string?)engineType.GetProperty("ActiveCharacterKey", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!.GetValue(engine);
+            int hpWhileLoggedOut = (int)getSettingsMethod.Invoke(engine, null)!.GetType().GetProperty("HpThresholdPercent")!.GetValue(getSettingsMethod.Invoke(engine, null)!)!;
+            if (keyWhileLoggedOut is not null || hpWhileLoggedOut == 73)
+                throw new Exception($"Logout must clear ActiveCharacterKey and reload shared settings (key={keyWhileLoggedOut}, hp={hpWhileLoggedOut})");
+
+            // Mutate shared settings while logged out (ResetUi) and verify HealerSelf's per-character file still has HpThresholdPercent=73!
             bool resetOk = (bool)pluginType.GetMethod("ResetUi")!.Invoke(plugin, null)!;
             if (!resetOk)
                 throw new Exception("ResetUi() returned false");
+            await Task.Delay(350);
+            using (var sharedAfterLogout = JsonDocument.Parse(File.ReadAllText(Path.Combine(pluginFolder, "healers-helper.json"))))
+            {
+                if (sharedAfterLogout.RootElement.GetProperty("HpThresholdPercent").GetInt32() == 73)
+                    throw new Exception("Character A's HpThresholdPercent=73 contaminated shared healers-helper.json after logout!");
+            }
+            using (var charAfterLogout = JsonDocument.Parse(File.ReadAllText(charProfilePath)))
+            {
+                if (charAfterLogout.RootElement.GetProperty("HpThresholdPercent").GetInt32() != 73)
+                    throw new Exception("Logout did not flush HealerSelf's HpThresholdPercent=73 to per-character profile!");
+            }
+            Console.WriteLine("PASS Logout flushes character profile and reloads shared healers-helper.json without contamination");
 
+            // Re-login as HealerSelf, mutate HpThresholdPercent=77, and immediately Dispose() BEFORE 250ms debounce fires!
+            mock.LoggedIn = true;
+            await (Task)tickOnce.Invoke(engine, null)!;
+            await mock.InvokeChatCommandAsync("hh", "hp 77");
             pluginType.GetMethod("Dispose")!.Invoke(plugin, null);
             if (mock.ChatCommandHandlers.ContainsKey("hh"))
                 throw new Exception("Dispose() did not remove 'hh' chat command handler");
-            Console.WriteLine("PASS ResetUi() and Dispose() cleanup");
+
+            using (var disposedDoc = JsonDocument.Parse(File.ReadAllText(charProfilePath)))
+            {
+                if (disposedDoc.RootElement.GetProperty("HpThresholdPercent").GetInt32() != 77)
+                    throw new Exception("Dispose() did not synchronously flush pending debounced settings to per-character profile");
+            }
+            Console.WriteLine("PASS ResetUi(), Dispose() cleanup, and synchronous debounced-save flush on Dispose()");
     }
+
+    private static async Task<object?> InvokeGenericTaskAsObjectAsync(MethodInfo method, object target)
+    {
+        Task task = (Task)method.Invoke(target, null)!;
+        await task.ConfigureAwait(false);
+        return task.GetType().GetProperty("Result")!.GetValue(task);
+    }
+
+    private sealed record MockHotbarSlot(uint Bar0, uint Slot0, uint RefDid, ulong ItemIid, uint ShortcutType);
 
     private sealed class IsolatedPluginAlc : AssemblyLoadContext
     {
@@ -869,6 +1559,18 @@ internal static class Program
         public object? LifeStateValue { get; set; }
         public long? SoulStoneId { get; set; }
         public int? IncapacitatedBonus { get; set; }
+        public float? PositiveHealingMultiplier { get; set; }
+        public float? NegativeHealingMultiplier { get; set; }
+        public float? RepairHealingMultiplier { get; set; }
+        public int? ResurrectWarded { get; set; }
+        public byte Region { get; set; } = 1;
+        public uint InstanceId { get; set; } = 1;
+        public byte LandblockX { get; set; } = 10;
+        public byte LandblockY { get; set; } = 10;
+        public Vector3? Position { get; set; }
+        public Dictionary<uint, double> DoubleProps { get; } = new();
+        public Dictionary<uint, int> IntProps { get; } = new();
+        public List<uint> InstanceGrantedFeatDids { get; } = new();
     }
 
     private sealed class Dh5MockHarness
@@ -877,27 +1579,55 @@ internal static class Program
         public object LifeStateAlive { get; }
         public object LifeStateIncap { get; }
         public object LifeStateDead { get; }
+        public string ServerName { get; set; } = "Argonnessen";
+        public int WaveDelayMs { get; set; }
+        public bool LoggedIn { get; set; } = true;
 
         public MockActor Self { get; }
+        public MockActor ActiveSelf { get; private set; }
         public MockActor Tank { get; }
         public MockActor Wizard { get; }
 
         public int LifeStateHydrationCount;
         public int SoulStoneHydrationCount;
         public int IncapBonusHydrationCount;
+        public int PositiveMultHydrationCount;
+        public int NegativeMultHydrationCount;
+        public int RepairMultHydrationCount;
+        public int ResurrectWardedHydrationCount;
+        public int MaxConcurrentGetEntity;
+        public int MaxConcurrentUpdateProperties;
+        private int _inFlightGetEntity;
+        private int _inFlightUpdateProperties;
+
         public int SelectObjectCalls;
+        public double ServerTimestamp;
+        public Func<uint, uint, ulong?, bool>? InvokeHotbarReturnOverride;
         public List<(uint Bar, uint Slot, ulong? TargetId)> InvokeHotbarCalls { get; } = new();
+        public List<(uint Did, ulong TargetId)> InvokeActionCalls { get; } = new();
+        public List<uint[]> SelfUpdatePropertiesCalls { get; } = new();
         public List<string> PrintedChatLines { get; } = new();
         public Dictionary<string, Delegate> ChatCommandHandlers { get; } = new(StringComparer.OrdinalIgnoreCase);
         public List<Func<ulong, bool, Task>> PartyConnectionHandlers { get; } = new();
         public List<Delegate> KeyDownHandlers { get; } = new();
+        public List<Delegate> HotbarUsageHandlers { get; } = new();
+        public List<MockHotbarSlot> HotbarSlots { get; } = new();
+        public List<uint> PreparedSpellDids { get; } = new();
+        public List<uint> KnownSpellDids { get; } = new();
+        public List<(string Name, uint[] Selected)> DestinyTrees { get; } = new();
+        public List<uint> CharacterBuildFeatDids { get; } = new();
+        public List<uint> GrsTrainedFeatDids { get; } = new();
+
+        private readonly Dictionary<uint, (string Name, Dictionary<uint, object> Props)> _weenies = new();
 
         public object GameDataProxy { get; }
         public object EventProviderProxy { get; }
 
         private readonly object _partyProxy;
+        private readonly Dictionary<ulong, MockActor> _actorsById = new();
         private readonly Dictionary<ulong, object> _entityProxies = new();
-        private readonly object _partyMembersList;
+        private readonly MethodInfo _delayedEntityFetchMethod;
+        private object _partyMembersList;
 
         public Dh5MockHarness(Assembly sdk)
         {
@@ -906,23 +1636,18 @@ internal static class Program
             LifeStateAlive = Enum.Parse(lifeEnum, "Alive");
             LifeStateIncap = Enum.Parse(lifeEnum, "Incapacitated");
             LifeStateDead = Enum.Parse(lifeEnum, "Dead");
+            _delayedEntityFetchMethod = typeof(Dh5MockHarness)
+                .GetMethod(nameof(RunDelayedEntityFetchAsync), BindingFlags.Instance | BindingFlags.NonPublic)!
+                .MakeGenericMethod(sdk.GetType("VoK.Sdk.IEntity")!);
 
             // Use valid player IIDs (MSB 0x02 for DDO players so EntityExtensions.IsPlayer is true)
             Self = new MockActor { Id = 0x0200000000000001UL, Name = "HealerSelf", HitPoints = 400, MaxHitPoints = 400, SpellPoints = 1800, MaxSpellPoints = 2000, LifeStateValue = LifeStateAlive };
+            ActiveSelf = Self;
             Tank = new MockActor { Id = 0x0200000000000002UL, Name = "Tank", HitPoints = -4, MaxHitPoints = 200, TempHitPoints = 150, SpellPoints = 0, MaxSpellPoints = 0, LifeStateValue = LifeStateIncap };
             Wizard = new MockActor { Id = 0x0200000000000003UL, Name = "Wizard", HitPoints = -15, MaxHitPoints = 200, SpellPoints = 400, MaxSpellPoints = 1500, LifeStateValue = LifeStateDead };
 
-            _entityProxies[Self.Id] = CreateEntityProxy(Self);
-            _entityProxies[Tank.Id] = CreateEntityProxy(Tank);
-            _entityProxies[Wizard.Id] = CreateEntityProxy(Wizard);
-
-            Type partyMemberType = sdk.GetType("VoK.Sdk.Ddo.IPartyMember")!;
-            var listType = typeof(List<>).MakeGenericType(partyMemberType);
-            var list = Activator.CreateInstance(listType)!;
-            var addMethod = listType.GetMethod("Add")!;
-            addMethod.Invoke(list, new[] { CreatePartyMemberProxy(Tank) });
-            addMethod.Invoke(list, new[] { CreatePartyMemberProxy(Wizard) });
-            _partyMembersList = list;
+            RegisterActor(Self);
+            _partyMembersList = BuildPartyMembersList([Tank, Wizard]);
 
             _partyProxy = CreateProxy(sdk.GetType("VoK.Sdk.Ddo.IPartyEventProvider")!, (m, _) =>
             {
@@ -947,6 +1672,13 @@ internal static class Program
                             KeyDownHandlers.Add(del);
                         return null;
                     });
+                if (m.Name == "get_OnHotbarUsage")
+                    return CreateProxy(m.ReturnType, (rm, rargs) =>
+                    {
+                        if (rm.Name == "AddHandler" && rargs is { Length: 1 } && rargs[0] is Delegate del)
+                            HotbarUsageHandlers.Add(del);
+                        return null;
+                    });
                 if (m.Name == "get_OnChatCommand")
                     return CreateProxy(m.ReturnType, (rm, rargs) =>
                     {
@@ -969,11 +1701,13 @@ internal static class Program
                 switch (m.Name)
                 {
                     case "GetCurrentCharacterId":
-                        return (ulong?)Self.Id;
+                        return LoggedIn ? (ulong?)ActiveSelf.Id : null;
+                    case "GetServerName":
+                        return ServerName;
                     case "GetCurrentCharacterAsync":
-                        return FromResultTyped(sdk.GetType("VoK.Sdk.IEntity")!, _entityProxies[Self.Id]);
+                        return FromResultTyped(sdk.GetType("VoK.Sdk.IEntity")!, _entityProxies[ActiveSelf.Id]);
                     case "GetCurrentCharacterNameAsync":
-                        return Task.FromResult(Self.Name);
+                        return Task.FromResult(ActiveSelf.Name);
                     case "InTownAsync":
                         return Task.FromResult<bool?>(false);
                     case "get_Party":
@@ -986,19 +1720,47 @@ internal static class Program
                         return _partyMembersList;
                     case "GetEntityAsync":
                         ulong eid = (ulong)args![0]!;
-                        MockActor? actor = eid == Self.Id ? Self : eid == Tank.Id ? Tank : eid == Wizard.Id ? Wizard : null;
-                        object? found = actor is not null && actor.InEntityBubble && _entityProxies.TryGetValue(eid, out object? proxy)
+                        object? found = _actorsById.TryGetValue(eid, out MockActor? actor)
+                            && actor.InEntityBubble
+                            && _entityProxies.TryGetValue(eid, out object? proxy)
                             ? proxy
                             : null;
-                        return FromResultTyped(sdk.GetType("VoK.Sdk.IEntity")!, found);
+                        return WaveDelayMs > 0
+                            ? _delayedEntityFetchMethod.Invoke(this, new[] { (object)WaveDelayMs, found })!
+                            : FromResultTyped(sdk.GetType("VoK.Sdk.IEntity")!, found);
+                    case "GetEntityLocation":
+                        ulong lid = (ulong)args![0]!;
+                        return _actorsById.TryGetValue(lid, out MockActor? locActor) && locActor.Position.HasValue
+                            ? CreateLocationProxy(locActor)
+                            : null;
                     case "GetSelectedObjectId":
                         return (ulong?)0x0300000000000999UL; // Hard-targeted raid boss
                     case "SelectObject":
                         SelectObjectCalls++;
                         return null;
                     case "InvokeHotbar":
-                        InvokeHotbarCalls.Add(((uint)args![0]!, (uint)args[1]!, (ulong?)args[2]));
-                        return true;
+                        uint hbBar = (uint)args![0]!;
+                        uint hbSlot = (uint)args[1]!;
+                        ulong? hbTarget = (ulong?)args[2];
+                        InvokeHotbarCalls.Add((hbBar, hbSlot, hbTarget));
+                        return InvokeHotbarReturnOverride is not null
+                            ? InvokeHotbarReturnOverride(hbBar, hbSlot, hbTarget)
+                            : true;
+                    case "InvokeAction":
+                        InvokeActionCalls.Add(((uint)args![0]!, (ulong)args[1]!));
+                        return null;
+                    case "GetServerTimestamp":
+                        return ServerTimestamp;
+                    case "GetHotbarMap":
+                        return BuildHotbarMapList();
+                    case "GetSpellbooks":
+                        return BuildSpellbooksList();
+                    case "get_DestinyTrees":
+                        return BuildEnhancementTreesList(DestinyTrees);
+                    case "GetWeenieProperties":
+                        return BuildWeeniePropsProxy((uint)args![0]!);
+                    case "GetCharacterBuildDataAsync":
+                        return FromResultTyped(sdk.GetType("VoK.Sdk.Ddo.ICharacter")!, BuildCharacterBuildProxy());
                     case "Print":
                         PrintedChatLines.Add((string)(args![0] ?? ""));
                         return true;
@@ -1009,11 +1771,290 @@ internal static class Program
                         return null;
                     case "GetCharacterNameFromId":
                         ulong cid = (ulong)args![0]!;
-                        return cid == Tank.Id ? Tank.Name : cid == Wizard.Id ? Wizard.Name : Self.Name;
+                        return _actorsById.TryGetValue(cid, out MockActor? named) ? named.Name : Self.Name;
                     default:
                         return DefaultFor(m.ReturnType);
                 }
             });
+        }
+
+        public void SetActiveSelf(MockActor actor)
+        {
+            RegisterActor(actor);
+            ActiveSelf = actor;
+        }
+
+        public void RegisterWeenie(uint did, string name, Dictionary<uint, object> props)
+        {
+            _weenies[did] = (name, props);
+        }
+
+        public async Task RaiseHotbarUsageAsync(uint bar0, uint slot0, uint refDid, ulong itemIid = 0, uint shortcutType = 1)
+        {
+            object slotProxy = CreateHotbarSlotProxy(new MockHotbarSlot(bar0, slot0, refDid, itemIid, shortcutType));
+            foreach (var h in HotbarUsageHandlers)
+                await (Task)h.DynamicInvoke(slotProxy)!;
+        }
+
+        private object CreateHotbarSlotProxy(MockHotbarSlot slot) =>
+            CreateProxy(Sdk.GetType("VoK.Sdk.Ddo.IHotbarSlot")!, (m, _) => m.Name switch
+            {
+                "get_Bar" => slot.Bar0,
+                "get_Slot" => slot.Slot0,
+                "get_ReferenceDid" => slot.RefDid,
+                "get_ItemIid" => slot.ItemIid,
+                "get_ShortcutType" => slot.ShortcutType,
+                _ => DefaultFor(m.ReturnType)
+            });
+
+        private object BuildHotbarMapList()
+        {
+            Type slotType = Sdk.GetType("VoK.Sdk.Ddo.IHotbarSlot")!;
+            Array arr = Array.CreateInstance(slotType, HotbarSlots.Count);
+            for (int i = 0; i < HotbarSlots.Count; i++)
+                arr.SetValue(CreateHotbarSlotProxy(HotbarSlots[i]), i);
+            return arr;
+        }
+
+        private object BuildSpellbooksList()
+        {
+            Type bookType = Sdk.GetType("VoK.Sdk.Ddo.ISpellbook")!;
+            var listType = typeof(List<>).MakeGenericType(bookType);
+            var list = Activator.CreateInstance(listType)!;
+            if (PreparedSpellDids.Count == 0 && KnownSpellDids.Count == 0)
+                return list;
+            object book = CreateProxy(bookType, (m, _) => m.Name switch
+            {
+                "get_PreparedSpells" => PreparedSpellDids.ToList(),
+                "get_KnownSpells" => KnownSpellDids.ToList(),
+                _ => DefaultFor(m.ReturnType)
+            });
+            listType.GetMethod("Add")!.Invoke(list, new[] { book });
+            return list;
+        }
+
+        private object BuildEnhancementTreesList(List<(string Name, uint[] Selected)> trees)
+        {
+            Type treeType = Sdk.GetType("VoK.Sdk.Ddo.IEnhancementTree")!;
+            var listType = typeof(List<>).MakeGenericType(treeType);
+            var list = Activator.CreateInstance(listType)!;
+            var add = listType.GetMethod("Add")!;
+            foreach (var (name, selected) in trees)
+            {
+                object proxy = CreateProxy(treeType, (m, _) => m.Name switch
+                {
+                    "get_Name" => name,
+                    "get_SelectedEnhancements" => selected,
+                    _ => DefaultFor(m.ReturnType)
+                });
+                add.Invoke(list, new[] { proxy });
+            }
+            return list;
+        }
+
+        private object? BuildWeeniePropsProxy(uint did)
+        {
+            if (!_weenies.TryGetValue(did, out var entry))
+                return null;
+
+            Type propCollType = Sdk.GetType("VoK.Sdk.Properties.IPropertyCollection")!;
+            Type u32PropType = Sdk.GetType("VoK.Sdk.Properties.IUInt32Property")!;
+            Type i32PropType = Sdk.GetType("VoK.Sdk.Properties.IInt32Property")!;
+            Type dblPropType = Sdk.GetType("VoK.Sdk.Properties.IDoubleProperty")!;
+            Type iPropType = Sdk.GetType("VoK.Sdk.Properties.IProperty")!;
+
+            object? MakeProp(uint pid, object val) => val switch
+            {
+                uint uv => CreateProxy(u32PropType, (pm, _) => pm.Name switch
+                {
+                    "get_PropertyId" => pid,
+                    "get_UInt32Value" => (uint?)uv,
+                    "get_Value" => uv,
+                    _ => DefaultFor(pm.ReturnType)
+                }),
+                int iv => CreateProxy(i32PropType, (pm, _) => pm.Name switch
+                {
+                    "get_PropertyId" => pid,
+                    "get_Int32Value" => (int?)iv,
+                    "get_Value" => iv,
+                    _ => DefaultFor(pm.ReturnType)
+                }),
+                double dv => CreateProxy(dblPropType, (pm, _) => pm.Name switch
+                {
+                    "get_PropertyId" => pid,
+                    "get_DoubleValue" => (double?)dv,
+                    "get_Value" => dv,
+                    _ => DefaultFor(pm.ReturnType)
+                }),
+                bool bv => CreateProxy(iPropType, (pm, _) => pm.Name switch
+                {
+                    "get_PropertyId" => pid,
+                    "get_Value" => bv,
+                    _ => DefaultFor(pm.ReturnType)
+                }),
+                _ => CreateProxy(u32PropType, (pm, _) => pm.Name switch
+                {
+                    "get_PropertyId" => pid,
+                    "get_Value" => val,
+                    _ => DefaultFor(pm.ReturnType)
+                })
+            };
+
+            return CreateProxy(propCollType, (cm, cargs) =>
+            {
+                if (cm.Name == "get_Name") return entry.Name;
+                if (cargs is { Length: 1 } && cargs[0] is uint pid)
+                {
+                    bool found = entry.Props.TryGetValue(pid, out object? val);
+                    return cm.Name switch
+                    {
+                        "GetPropertyIdProperty" => found && val is uint uv ? MakeProp(pid, uv) : null,
+                        "GetUInt32PropertyValue" => found && val is uint uv ? (uint?)uv : null,
+                        "GetInt32PropertyValue" => found && val is int iv ? (int?)iv : null,
+                        "GetDoublePropertyValue" => found && val is double dv ? (double?)dv : null,
+                        "GetProperty" => found && val is not null ? MakeProp(pid, val) : null,
+                        _ => DefaultFor(cm.ReturnType)
+                    };
+                }
+                return DefaultFor(cm.ReturnType);
+            });
+        }
+
+        private object BuildCharacterBuildProxy()
+        {
+            Type charType = Sdk.GetType("VoK.Sdk.Ddo.ICharacter")!;
+            Type propCollType = Sdk.GetType("VoK.Sdk.Properties.IPropertyCollection")!;
+            Type arrPropType = Sdk.GetType("VoK.Sdk.Properties.IArrayProperty")!;
+            Type u32PropType = Sdk.GetType("VoK.Sdk.Properties.IUInt32Property")!;
+            Type iPropType = Sdk.GetType("VoK.Sdk.Properties.IProperty")!;
+
+            var featItemListType = typeof(List<>).MakeGenericType(iPropType);
+            var featItemList = Activator.CreateInstance(featItemListType)!;
+            var addItem = featItemListType.GetMethod("Add")!;
+            foreach (uint featDid in CharacterBuildFeatDids)
+            {
+                uint captured = featDid;
+                object item = CreateProxy(u32PropType, (pm, _) => pm.Name switch
+                {
+                    "get_PropertyId" => 0x10001516u,
+                    "get_UInt32Value" => (uint?)captured,
+                    "get_Value" => captured,
+                    _ => DefaultFor(pm.ReturnType)
+                });
+                addItem.Invoke(featItemList, new[] { item });
+            }
+
+            object featArrayProp = CreateProxy(arrPropType, (am, _) => am.Name switch
+            {
+                "get_PropertyId" => 0x10001510u,
+                "get_Properties" => featItemList,
+                _ => DefaultFor(am.ReturnType)
+            });
+
+            var rootList = Activator.CreateInstance(featItemListType)!;
+            addItem.Invoke(rootList, new[] { featArrayProp });
+
+            if (GrsTrainedFeatDids.Count > 0)
+            {
+                var grsList = Activator.CreateInstance(featItemListType)!;
+                foreach (uint grsDid in GrsTrainedFeatDids)
+                {
+                    uint captured = grsDid;
+                    object grsItem = CreateProxy(u32PropType, (pm, _) => pm.Name switch
+                    {
+                        "get_PropertyId" => 0x100025BEu,
+                        "get_UInt32Value" => (uint?)captured,
+                        "get_Value" => captured,
+                        _ => DefaultFor(pm.ReturnType)
+                    });
+                    addItem.Invoke(grsList, new[] { grsItem });
+                }
+                object advFeatArrProp = CreateProxy(arrPropType, (am, _) => am.Name switch
+                {
+                    "get_PropertyId" => 0x10002125u,
+                    "get_Properties" => grsList,
+                    _ => DefaultFor(am.ReturnType)
+                });
+                addItem.Invoke(rootList, new[] { advFeatArrProp });
+            }
+
+            object charProps = CreateProxy(propCollType, (cm, _) => cm.Name switch
+            {
+                "get_Properties" => rootList,
+                _ => DefaultFor(cm.ReturnType)
+            });
+
+            return CreateProxy(charType, (m, _) => m.Name switch
+            {
+                "get_Id" => ActiveSelf.Id,
+                "get_Name" => ActiveSelf.Name,
+                "get_Properties" => charProps,
+                _ => DefaultFor(m.ReturnType)
+            });
+        }
+
+        public void ResetHydrationCounters()
+        {
+            LifeStateHydrationCount = 0;
+            SoulStoneHydrationCount = 0;
+            IncapBonusHydrationCount = 0;
+            PositiveMultHydrationCount = 0;
+            NegativeMultHydrationCount = 0;
+            RepairMultHydrationCount = 0;
+            ResurrectWardedHydrationCount = 0;
+            MaxConcurrentGetEntity = 0;
+            MaxConcurrentUpdateProperties = 0;
+        }
+
+        public void SetPartyMembers(IEnumerable<MockActor> members)
+        {
+            _partyMembersList = BuildPartyMembersList(members);
+        }
+
+        private void RegisterActor(MockActor actor)
+        {
+            _actorsById[actor.Id] = actor;
+            if (!_entityProxies.ContainsKey(actor.Id))
+                _entityProxies[actor.Id] = CreateEntityProxy(actor);
+        }
+
+        private object BuildPartyMembersList(IEnumerable<MockActor> members)
+        {
+            Type partyMemberType = Sdk.GetType("VoK.Sdk.Ddo.IPartyMember")!;
+            var listType = typeof(List<>).MakeGenericType(partyMemberType);
+            var list = Activator.CreateInstance(listType)!;
+            var addMethod = listType.GetMethod("Add")!;
+            foreach (var actor in members)
+            {
+                RegisterActor(actor);
+                addMethod.Invoke(list, new[] { CreatePartyMemberProxy(actor) });
+            }
+            return list;
+        }
+
+        private async Task<T?> RunDelayedEntityFetchAsync<T>(int delayMs, T? value)
+        {
+            int cur = Interlocked.Increment(ref _inFlightGetEntity);
+            UpdateMax(ref MaxConcurrentGetEntity, cur);
+            try
+            {
+                await Task.Delay(delayMs).ConfigureAwait(false);
+                return value;
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _inFlightGetEntity);
+            }
+        }
+
+        private static void UpdateMax(ref int target, int candidate)
+        {
+            int initial;
+            while ((initial = Volatile.Read(ref target)) < candidate)
+            {
+                if (Interlocked.CompareExchange(ref target, candidate, initial) == initial)
+                    break;
+            }
         }
 
         public async Task RaisePartyConnectionChangedAsync(ulong id, bool connected)
@@ -1064,12 +2105,29 @@ internal static class Program
             });
         }
 
+        private object CreateLocationProxy(MockActor actor)
+        {
+            return CreateProxy(Sdk.GetType("VoK.Sdk.ILocation")!, (m, _) => m.Name switch
+            {
+                "get_Region" => actor.Region,
+                "get_InstanceId" => actor.InstanceId,
+                "get_LandblockRaw" => ((uint)actor.LandblockX << 24) | ((uint)actor.LandblockY << 16),
+                "get_LandblockX" => actor.LandblockX,
+                "get_LandblockY" => actor.LandblockY,
+                "get_Indoors" => false,
+                "get_Position" => actor.Position,
+                _ => DefaultFor(m.ReturnType)
+            });
+        }
+
         private object CreateEntityProxy(MockActor actor)
         {
             Type propCollType = Sdk.GetType("VoK.Sdk.Properties.IPropertyCollection")!;
             Type enumPropType = Sdk.GetType("VoK.Sdk.Properties.IEnumProperty")!;
             Type int32PropType = Sdk.GetType("VoK.Sdk.Properties.IInt32Property")!;
             Type int64PropType = Sdk.GetType("VoK.Sdk.Properties.IInt64Property")!;
+            Type floatPropType = Sdk.GetType("VoK.Sdk.Properties.IFloatProperty")!;
+            Type doublePropType = Sdk.GetType("VoK.Sdk.Properties.IDoubleProperty")!;
             Type iPropType = Sdk.GetType("VoK.Sdk.Properties.IProperty")!;
 
             object MakeLifeProp() => CreateProxy(enumPropType, (pm, _) => pm.Name switch
@@ -1101,13 +2159,61 @@ internal static class Program
                 })
                 : null;
 
-            object? LookupProperty(uint id) => id switch
+            object? MakeFloatProp(uint propId, float? value) => value is float fv
+                ? CreateProxy(floatPropType, (pm, _) => pm.Name switch
+                {
+                    "get_PropertyId" => propId,
+                    "get_FloatValue" => (float?)fv,
+                    "get_Value" => fv,
+                    _ => DefaultFor(pm.ReturnType)
+                })
+                : null;
+
+            object? MakeResurrectWardedProp() => actor.ResurrectWarded is int ward
+                ? CreateProxy(int32PropType, (pm, _) => pm.Name switch
+                {
+                    "get_PropertyId" => DeathIsResurrectWardedPropertyId,
+                    "get_Int32Value" => (int?)ward,
+                    "get_Value" => ward,
+                    _ => DefaultFor(pm.ReturnType)
+                })
+                : null;
+
+            object? LookupProperty(uint id)
             {
-                LifeStatePropertyId => MakeLifeProp(),
-                SoulStonePropertyId => MakeSoulStoneProp(),
-                IncapacitatedBonusPropertyId => MakeIncapBonusProp(),
-                _ => null
-            };
+                if (actor.DoubleProps.TryGetValue(id, out double dv))
+                {
+                    return CreateProxy(doublePropType, (pm, _) => pm.Name switch
+                    {
+                        "get_PropertyId" => id,
+                        "get_DoubleValue" => (double?)dv,
+                        "get_Value" => dv,
+                        _ => DefaultFor(pm.ReturnType)
+                    });
+                }
+                if (actor.IntProps.TryGetValue(id, out int iv))
+                {
+                    return CreateProxy(int32PropType, (pm, _) => pm.Name switch
+                    {
+                        "get_PropertyId" => id,
+                        "get_Int32Value" => (int?)iv,
+                        "get_Value" => iv,
+                        _ => DefaultFor(pm.ReturnType)
+                    });
+                }
+
+                return id switch
+                {
+                    LifeStatePropertyId => MakeLifeProp(),
+                    SoulStonePropertyId => MakeSoulStoneProp(),
+                    IncapacitatedBonusPropertyId => MakeIncapBonusProp(),
+                    PositiveDamageVulnerabilityPropertyId => MakeFloatProp(PositiveDamageVulnerabilityPropertyId, actor.PositiveHealingMultiplier),
+                    NegativeDamageVulnerabilityPropertyId => MakeFloatProp(NegativeDamageVulnerabilityPropertyId, actor.NegativeHealingMultiplier),
+                    RepairDamageVulnerabilityPropertyId => MakeFloatProp(RepairDamageVulnerabilityPropertyId, actor.RepairHealingMultiplier),
+                    DeathIsResurrectWardedPropertyId => MakeResurrectWardedProp(),
+                    _ => null
+                };
+            }
 
             object propColl = CreateProxy(propCollType, (cm, cargs) =>
             {
@@ -1121,6 +2227,35 @@ internal static class Program
                     add.Invoke(list, new[] { MakeLifeProp() });
                     if (MakeSoulStoneProp() is { } ss) add.Invoke(list, new[] { ss });
                     if (MakeIncapBonusProp() is { } inc) add.Invoke(list, new[] { inc });
+                    if (MakeFloatProp(PositiveDamageVulnerabilityPropertyId, actor.PositiveHealingMultiplier) is { } pos) add.Invoke(list, new[] { pos });
+                    if (MakeFloatProp(NegativeDamageVulnerabilityPropertyId, actor.NegativeHealingMultiplier) is { } neg) add.Invoke(list, new[] { neg });
+                    if (MakeFloatProp(RepairDamageVulnerabilityPropertyId, actor.RepairHealingMultiplier) is { } rep) add.Invoke(list, new[] { rep });
+                    if (MakeResurrectWardedProp() is { } rw) add.Invoke(list, new[] { rw });
+                    if (actor.InstanceGrantedFeatDids.Count > 0)
+                    {
+                        Type arrPropType = Sdk.GetType("VoK.Sdk.Properties.IArrayProperty")!;
+                        Type u32PropType = Sdk.GetType("VoK.Sdk.Properties.IUInt32Property")!;
+                        var featList = Activator.CreateInstance(listType)!;
+                        foreach (uint fdid in actor.InstanceGrantedFeatDids)
+                        {
+                            uint captured = fdid;
+                            object fitem = CreateProxy(u32PropType, (pm, _) => pm.Name switch
+                            {
+                                "get_PropertyId" => 0x10001516u,
+                                "get_UInt32Value" => (uint?)captured,
+                                "get_Value" => captured,
+                                _ => DefaultFor(pm.ReturnType)
+                            });
+                            add.Invoke(featList, new[] { fitem });
+                        }
+                        object grantedArr = CreateProxy(arrPropType, (am, _) => am.Name switch
+                        {
+                            "get_PropertyId" => 0x10001510u,
+                            "get_Properties" => featList,
+                            _ => DefaultFor(am.ReturnType)
+                        });
+                        add.Invoke(list, new[] { grantedArr });
+                    }
                     return list;
                 }
                 return DefaultFor(cm.ReturnType);
@@ -1136,23 +2271,45 @@ internal static class Program
                 "get_HitPoints_Temp" => (int?)actor.TempHitPoints,
                 "get_SpellPoints_Current" => (int?)actor.SpellPoints,
                 "get_SpellPoints_Max" => (int?)actor.MaxSpellPoints,
+                "get_Location" => actor.Position.HasValue ? CreateLocationProxy(actor) : null,
+                "get_Position" => actor.Position,
                 "get_InstanceProperties" => propColl,
                 "GetProperty" when args is { Length: 1 } => LookupProperty((uint)args[0]!),
-                "UpdateProperties" => HandleUpdateProperties(args),
+                "UpdateProperties" => HandleUpdateProperties(actor.Id, args),
                 _ => DefaultFor(m.ReturnType)
             });
         }
 
-        private Task HandleUpdateProperties(object?[]? args)
+        private async Task HandleUpdateProperties(ulong actorId, object?[]? args)
         {
             if (args is { Length: 1 } && args[0] is IEnumerable<uint> ids)
             {
-                var set = ids.ToHashSet();
-                if (set.Contains(LifeStatePropertyId)) LifeStateHydrationCount++;
-                if (set.Contains(SoulStonePropertyId)) SoulStoneHydrationCount++;
-                if (set.Contains(IncapacitatedBonusPropertyId)) IncapBonusHydrationCount++;
+                uint[] idArr = ids.ToArray();
+                if (actorId == Self.Id)
+                    SelfUpdatePropertiesCalls.Add(idArr);
+                var set = idArr.ToHashSet();
+                if (set.Contains(LifeStatePropertyId)) Interlocked.Increment(ref LifeStateHydrationCount);
+                if (set.Contains(SoulStonePropertyId)) Interlocked.Increment(ref SoulStoneHydrationCount);
+                if (set.Contains(IncapacitatedBonusPropertyId)) Interlocked.Increment(ref IncapBonusHydrationCount);
+                if (set.Contains(PositiveDamageVulnerabilityPropertyId)) Interlocked.Increment(ref PositiveMultHydrationCount);
+                if (set.Contains(NegativeDamageVulnerabilityPropertyId)) Interlocked.Increment(ref NegativeMultHydrationCount);
+                if (set.Contains(RepairDamageVulnerabilityPropertyId)) Interlocked.Increment(ref RepairMultHydrationCount);
+                if (set.Contains(DeathIsResurrectWardedPropertyId)) Interlocked.Increment(ref ResurrectWardedHydrationCount);
             }
-            return Task.CompletedTask;
+
+            if (WaveDelayMs > 0)
+            {
+                int cur = Interlocked.Increment(ref _inFlightUpdateProperties);
+                UpdateMax(ref MaxConcurrentUpdateProperties, cur);
+                try
+                {
+                    await Task.Delay(WaveDelayMs).ConfigureAwait(false);
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref _inFlightUpdateProperties);
+                }
+            }
         }
 
         private static object CreateNoOpRegistrar(Type registrarType) =>

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Numerics;
 
 namespace VoK.HealersHelper;
 
@@ -88,6 +89,324 @@ public sealed record HotkeyBinding(int VirtualKey, bool Ctrl, bool Shift, bool A
     }
 }
 
+public sealed record QuickCastEntry(
+    int Hotbar,
+    int Slot,
+    uint ActionDid,
+    string Name = "",
+    double CooldownSeconds = 0.0,
+    bool Enabled = true)
+{
+    public bool IsHotbar => Hotbar is >= 1 and <= 20 && Slot is >= 1 and <= 10;
+    public bool IsDirectAction => !IsHotbar && ActionDid > 0;
+    public bool IsConfigured => IsHotbar || IsDirectAction;
+
+    public QuickCastEntry Normalize()
+    {
+        int hb = Math.Clamp(Hotbar, 0, 20);
+        int sl = hb > 0 ? Math.Clamp(Slot, 1, 10) : Math.Clamp(Slot, 0, 10);
+        double cd = double.IsFinite(CooldownSeconds)
+            ? Math.Clamp(Math.Round(CooldownSeconds, 2), 0.0, 600.0)
+            : 0.0;
+        string cleanName = (Name ?? "").Trim();
+        if (cleanName.Length > 80)
+            cleanName = cleanName[..80];
+        return new QuickCastEntry(hb, sl, ActionDid, cleanName, cd, Enabled);
+    }
+
+    public string FormatLabel()
+    {
+        if (IsHotbar)
+        {
+            return string.IsNullOrWhiteSpace(Name)
+                ? string.Create(CultureInfo.InvariantCulture, $"Bar {Hotbar} Slot {Slot}")
+                : string.Create(CultureInfo.InvariantCulture, $"{Name} (B{Hotbar}S{Slot})");
+        }
+
+        if (ActionDid > 0)
+        {
+            return string.IsNullOrWhiteSpace(Name)
+                ? string.Create(CultureInfo.InvariantCulture, $"Action 0x{ActionDid:X}")
+                : Name;
+        }
+
+        return string.IsNullOrWhiteSpace(Name) ? "Unconfigured" : Name;
+    }
+}
+
+internal enum QuickCastReadinessState
+{
+    Ready = 0,
+    OnCooldown = 1,
+    NoCharges = 2,
+    LowSp = 3,
+    Disabled = 4,
+    Unconfigured = 5
+}
+
+internal readonly record struct QuickCastReadiness(
+    QuickCastReadinessState State,
+    double CooldownRemainingSeconds = 0.0,
+    int? RemainingCharges = null,
+    int? RequiredSp = null)
+{
+    public bool IsReady => State == QuickCastReadinessState.Ready;
+
+    public string FormatBadge() => State switch
+    {
+        QuickCastReadinessState.Ready => RemainingCharges is int chg
+            ? string.Create(CultureInfo.InvariantCulture, $"READY ({chg})")
+            : "READY",
+        QuickCastReadinessState.OnCooldown => string.Create(CultureInfo.InvariantCulture, $"CD {CooldownRemainingSeconds:0.0}s"),
+        QuickCastReadinessState.NoCharges => "0 CHG",
+        QuickCastReadinessState.LowSp => "LOW SP",
+        QuickCastReadinessState.Disabled => "OFF",
+        _ => "UNSET"
+    };
+}
+
+internal sealed record ResolvedActionMetadata(
+    uint InputDid,
+    uint ResolvedActionDid,
+    string Name,
+    uint[] CooldownTimerPropIds,
+    uint? RequiredNonZeroPropId,
+    double BaseCooldownSeconds,
+    int SpCost,
+    bool IsActive,
+    bool IsToggle,
+    bool IsHarmful);
+
+// Pure portable cooldown, charge, and SP readiness tracker shared by DH 5 engine & unit tests.
+internal sealed class QuickCastCooldownTracker
+{
+    private const double ServerCooldownEpsilonSeconds = 0.05;
+    private const double MaxServerProjectionSeconds = 5.0;
+
+    private readonly Dictionary<(int Bar1, int Slot1), double> _localHotbarUntil = new();
+    private readonly Dictionary<uint, double> _localActionUntil = new();
+    private readonly Dictionary<uint, double> _serverTimerExpiry = new();
+    private readonly Dictionary<uint, int> _chargeValues = new();
+    private readonly HashSet<uint> _everPositiveChargeProps = new();
+
+    private double _lastServerTimestamp;
+    private double _lastServerSampleMono;
+
+    public void RecordLocalUse(int hotbar1, int slot1, uint actionDid, double cooldownSeconds, double now)
+    {
+        if (!double.IsFinite(cooldownSeconds) || cooldownSeconds <= 0.0 || !double.IsFinite(now))
+            return;
+
+        double clampedCd = Math.Clamp(cooldownSeconds, 0.05, 600.0);
+        double until = now + clampedCd;
+
+        if (hotbar1 is >= 1 and <= 20 && slot1 is >= 1 and <= 10)
+        {
+            var key = (hotbar1, slot1);
+            if (!_localHotbarUntil.TryGetValue(key, out double existing) || until > existing)
+                _localHotbarUntil[key] = until;
+        }
+
+        if (actionDid > 0)
+        {
+            if (!_localActionUntil.TryGetValue(actionDid, out double existing) || until > existing)
+                _localActionUntil[actionDid] = until;
+        }
+    }
+
+    public void UpdateServerSnapshot(
+        double serverTimestamp,
+        IReadOnlyDictionary<uint, double>? timerExpiries,
+        IReadOnlyDictionary<uint, int?>? chargeObservations,
+        bool hydrationSucceeded,
+        double now)
+    {
+        if (double.IsFinite(serverTimestamp) && serverTimestamp > 0.0)
+        {
+            _lastServerTimestamp = serverTimestamp;
+            _lastServerSampleMono = double.IsFinite(now) ? now : 0.0;
+        }
+
+        if (timerExpiries is not null)
+        {
+            foreach (var kv in timerExpiries)
+            {
+                if (kv.Key == 0) continue;
+                if (double.IsFinite(kv.Value) && kv.Value > 0.0)
+                    _serverTimerExpiry[kv.Key] = kv.Value;
+                else
+                    _serverTimerExpiry.Remove(kv.Key);
+            }
+        }
+
+        if (chargeObservations is not null)
+        {
+            foreach (var kv in chargeObservations)
+            {
+                if (kv.Key == 0) continue;
+                if (kv.Value is int count)
+                {
+                    _chargeValues[kv.Key] = count;
+                    if (count > 0)
+                        _everPositiveChargeProps.Add(kv.Key);
+                }
+                else if (hydrationSucceeded && _everPositiveChargeProps.Contains(kv.Key))
+                {
+                    _chargeValues[kv.Key] = 0;
+                }
+            }
+        }
+    }
+
+    public QuickCastReadiness Evaluate(
+        QuickCastEntry entry,
+        ResolvedActionMetadata? meta,
+        int? currentSelfSp,
+        double now)
+    {
+        if (entry is null || !entry.IsConfigured)
+            return new QuickCastReadiness(QuickCastReadinessState.Unconfigured);
+
+        if (!entry.Enabled)
+            return new QuickCastReadiness(QuickCastReadinessState.Disabled);
+
+        double remainingCd = 0.0;
+        if (double.IsFinite(now))
+        {
+            if (entry.IsHotbar
+                && _localHotbarUntil.TryGetValue((entry.Hotbar, entry.Slot), out double hbUntil)
+                && hbUntil > now)
+            {
+                remainingCd = Math.Max(remainingCd, hbUntil - now);
+            }
+
+            if (entry.ActionDid > 0
+                && _localActionUntil.TryGetValue(entry.ActionDid, out double actUntil)
+                && actUntil > now)
+            {
+                remainingCd = Math.Max(remainingCd, actUntil - now);
+            }
+
+            if (meta is { ResolvedActionDid: > 0 }
+                && meta.ResolvedActionDid != entry.ActionDid
+                && _localActionUntil.TryGetValue(meta.ResolvedActionDid, out double resUntil)
+                && resUntil > now)
+            {
+                remainingCd = Math.Max(remainingCd, resUntil - now);
+            }
+
+            if (meta?.CooldownTimerPropIds is { Length: > 0 } timerIds && _lastServerTimestamp > 0.0)
+            {
+                double elapsedSinceSample = now > _lastServerSampleMono
+                    ? Math.Min(now - _lastServerSampleMono, MaxServerProjectionSeconds)
+                    : 0.0;
+                double serverNow = _lastServerTimestamp + elapsedSinceSample;
+
+                for (int i = 0; i < timerIds.Length; i++)
+                {
+                    uint tid = timerIds[i];
+                    if (tid != 0 && _serverTimerExpiry.TryGetValue(tid, out double expiry) && expiry > serverNow + ServerCooldownEpsilonSeconds)
+                    {
+                        remainingCd = Math.Max(remainingCd, expiry - serverNow);
+                    }
+                }
+            }
+        }
+
+        int? observedCharges = null;
+        if (meta?.RequiredNonZeroPropId is uint chargePropId && chargePropId != 0
+            && _chargeValues.TryGetValue(chargePropId, out int chg))
+        {
+            observedCharges = chg;
+            if (chg <= 0)
+            {
+                return new QuickCastReadiness(
+                    QuickCastReadinessState.NoCharges,
+                    remainingCd > ServerCooldownEpsilonSeconds ? remainingCd : 0.0,
+                    0,
+                    meta.SpCost > 0 ? meta.SpCost : null);
+            }
+        }
+
+        if (remainingCd > ServerCooldownEpsilonSeconds)
+        {
+            return new QuickCastReadiness(
+                QuickCastReadinessState.OnCooldown,
+                remainingCd,
+                observedCharges,
+                meta is { SpCost: > 0 } ? meta.SpCost : null);
+        }
+
+        if (meta is { SpCost: > 0 } && currentSelfSp is int sp && sp < meta.SpCost)
+        {
+            return new QuickCastReadiness(
+                QuickCastReadinessState.LowSp,
+                0.0,
+                observedCharges,
+                meta.SpCost);
+        }
+
+        return new QuickCastReadiness(
+            QuickCastReadinessState.Ready,
+            0.0,
+            observedCharges,
+            meta is { SpCost: > 0 } ? meta.SpCost : null);
+    }
+
+    public void PruneExpiredLocal(double now)
+    {
+        if (!double.IsFinite(now))
+            return;
+
+        if (_localHotbarUntil.Count > 0)
+        {
+            List<(int, int)>? stale = null;
+            foreach (var kv in _localHotbarUntil)
+            {
+                if (now >= kv.Value)
+                {
+                    stale ??= new List<(int, int)>();
+                    stale.Add(kv.Key);
+                }
+            }
+            if (stale is not null)
+            {
+                for (int i = 0; i < stale.Count; i++)
+                    _localHotbarUntil.Remove(stale[i]);
+            }
+        }
+
+        if (_localActionUntil.Count > 0)
+        {
+            List<uint>? stale = null;
+            foreach (var kv in _localActionUntil)
+            {
+                if (now >= kv.Value)
+                {
+                    stale ??= new List<uint>();
+                    stale.Add(kv.Key);
+                }
+            }
+            if (stale is not null)
+            {
+                for (int i = 0; i < stale.Count; i++)
+                    _localActionUntil.Remove(stale[i]);
+            }
+        }
+    }
+
+    public void Reset()
+    {
+        _localHotbarUntil.Clear();
+        _localActionUntil.Clear();
+        _serverTimerExpiry.Clear();
+        _chargeValues.Clear();
+        _everPositiveChargeProps.Clear();
+        _lastServerTimestamp = 0.0;
+        _lastServerSampleMono = 0.0;
+    }
+}
+
 internal sealed record WatchedMemberSnapshot(
     ulong Id,
     string Name,
@@ -99,13 +418,35 @@ internal sealed record WatchedMemberSnapshot(
     bool IsTrulyDead = false,
     int TempHitPoints = 0,
     int SpellPoints = 0,
-    int MaxSpellPoints = 0)
+    int MaxSpellPoints = 0,
+    bool IsHealBlocked = false,
+    bool IsRaiseWarded = false,
+    double? DistanceMeters = null,
+    bool IsOutOfRange = false,
+    float? PositiveHealingMultiplier = null,
+    float? NegativeHealingMultiplier = null,
+    float? RepairHealingMultiplier = null,
+    bool IsRaiseLockedOut = false)
 {
     public double Percent => MaxHitPoints > 0
         ? Math.Clamp(HitPoints * 100.0 / MaxHitPoints, -999, 100)
         : 100;
 
     public bool IsIncapacitated => (IsDeadOrDown || (MaxHitPoints > 0 && HitPoints <= 0)) && !IsTrulyDead;
+
+    public bool IsUndeadForm =>
+        (IsHealBlocked || LifeStatusEvaluator.IsPositiveHealBlocked(PositiveHealingMultiplier))
+        && NegativeHealingMultiplier is float neg
+        && float.IsFinite(neg)
+        && neg > LifeStatusEvaluator.HealBlockMultiplierThreshold;
+
+    public bool IsConstructRepairable =>
+        RepairHealingMultiplier is float rep
+        && float.IsFinite(rep)
+        && rep > LifeStatusEvaluator.HealBlockMultiplierThreshold;
+
+    public bool IsActionableTarget =>
+        Connected && !IsOutOfRange && (IsTrulyDead ? (!IsRaiseWarded && !IsRaiseLockedOut) : !IsHealBlocked);
 
     public double EffectivePercent(bool includeTempHp)
     {
@@ -131,10 +472,24 @@ internal static class LifeStatusEvaluator
     public const uint DeathLifeStatePropertyId = 0x10000E0Cu;
     public const uint DeathSoulStoneIdPropertyId = 0x10001868u;
     public const uint HitPointsIncapacitatedBonusPropertyId = 0x10008250u;
+    public const uint PositiveDamageVulnerabilityPropertyId = 0x10000B60u;
+    public const uint NegativeDamageVulnerabilityPropertyId = 0x10000B5Cu;
+    public const uint RepairDamageVulnerabilityPropertyId = 0x10001CDEu;
+    public const uint DeathIsResurrectWardedPropertyId = 0x1000CD04u;
+
+    public const float HealBlockMultiplierThreshold = 0.001f;
 
     public const int DefaultFallbackDeathHp = -200;
     public const int MinFallbackDeathHp = -5000;
     public const int MaxFallbackDeathHp = 0;
+
+    public static bool IsPositiveHealBlocked(float? positiveHealingMultiplier) =>
+        positiveHealingMultiplier is float mult
+        && float.IsFinite(mult)
+        && mult <= HealBlockMultiplierThreshold;
+
+    public static bool IsRaiseWarded(int? resurrectWardedRaw) =>
+        resurrectWardedRaw is int raw && raw != 0;
 
     public static (bool IsDown, bool IsTrulyDead) EvaluateMemberLifeStatus(
         bool connected,
@@ -183,6 +538,200 @@ internal static class LifeStatusEvaluator
 
         return (true, false);
     }
+}
+
+internal sealed record LocationSample(
+    byte Region,
+    uint InstanceId,
+    uint LandblockRaw,
+    byte LandblockX,
+    byte LandblockY,
+    bool Indoors,
+    Vector3? Position);
+
+// Pure portable DDO world-space distance & cast-range evaluation (160m landblock stride).
+internal static class LocationDistanceCalculator
+{
+    public const float LandblockSizeMeters = 160.0f;
+
+    public static Vector3 ToWorldPosition(LocationSample location, Vector3 position) =>
+        new(
+            LandblockSizeMeters * location.LandblockX + position.X,
+            LandblockSizeMeters * location.LandblockY + position.Y,
+            position.Z);
+
+    public static bool TryComputeDistanceMeters(
+        LocationSample? selfLoc,
+        LocationSample? targetLoc,
+        out double distanceMeters)
+    {
+        distanceMeters = 0.0;
+        if (selfLoc?.Position is not Vector3 selfPos || targetLoc?.Position is not Vector3 targetPos)
+            return false;
+
+        if (!IsFinite(selfPos) || !IsFinite(targetPos))
+            return false;
+
+        if (selfLoc.Region != targetLoc.Region)
+            return false;
+
+        if (selfLoc.InstanceId != 0 && targetLoc.InstanceId != 0 && selfLoc.InstanceId != targetLoc.InstanceId)
+            return false;
+
+        Vector3 selfWorld = ToWorldPosition(selfLoc, selfPos);
+        Vector3 targetWorld = ToWorldPosition(targetLoc, targetPos);
+        double dx = (double)targetWorld.X - selfWorld.X;
+        double dy = (double)targetWorld.Y - selfWorld.Y;
+        double dz = (double)targetWorld.Z - selfWorld.Z;
+        double dist = Math.Sqrt(dx * dx + dy * dy + dz * dz);
+        if (!double.IsFinite(dist))
+            return false;
+
+        distanceMeters = dist;
+        return true;
+    }
+
+    public static (double? DistanceMeters, bool IsOutOfRange) EvaluateRangeStatus(
+        bool isSelf,
+        bool hasLiveEntity,
+        double maxCastRangeMeters,
+        LocationSample? selfLoc,
+        LocationSample? targetLoc)
+    {
+        if (isSelf)
+            return (0.0, false);
+
+        bool hasDist = TryComputeDistanceMeters(selfLoc, targetLoc, out double dist);
+        if (!double.IsFinite(maxCastRangeMeters) || maxCastRangeMeters <= 0.0)
+            return (hasDist ? dist : null, false);
+
+        if (!hasLiveEntity)
+            return (null, true);
+
+        if (hasDist)
+            return (dist, dist > maxCastRangeMeters);
+
+        if (selfLoc is { Position: not null } && targetLoc is null)
+            return (null, true);
+
+        return (null, false);
+    }
+
+    private static bool IsFinite(Vector3 v) =>
+        float.IsFinite(v.X) && float.IsFinite(v.Y) && float.IsFinite(v.Z);
+}
+
+// Prevents rapid double-raise waste on the same soulstone: allows 2 attempts within
+// BurstWindowSeconds (1.2s); on the 2nd attempt within 1.2s (or while locked), locks
+// out that target until now + LockoutSeconds (4.5s).
+internal sealed class RaiseLockoutTracker
+{
+    public const double BurstWindowSeconds = 1.2;
+    public const double LockoutSeconds = 4.5;
+
+    private readonly record struct TargetLockout(double LastAttemptAt, double LockedUntil);
+    private readonly Dictionary<ulong, TargetLockout> _entries = new();
+
+    public bool IsLockedOut(ulong targetId, double now)
+    {
+        if (targetId == 0 || targetId == ulong.MaxValue || !double.IsFinite(now))
+            return false;
+
+        return _entries.TryGetValue(targetId, out var entry) && now < entry.LockedUntil;
+    }
+
+    public double GetLockoutRemainingSeconds(ulong targetId, double now)
+    {
+        if (targetId == 0 || targetId == ulong.MaxValue || !double.IsFinite(now))
+            return 0.0;
+
+        if (_entries.TryGetValue(targetId, out var entry) && now < entry.LockedUntil)
+            return entry.LockedUntil - now;
+
+        return 0.0;
+    }
+
+    public bool RecordAttempt(ulong targetId, double now)
+    {
+        if (targetId == 0 || targetId == ulong.MaxValue || !double.IsFinite(now))
+            return false;
+
+        if (_entries.TryGetValue(targetId, out var existing))
+        {
+            bool currentlyLocked = now < existing.LockedUntil;
+            bool withinBurst = now >= existing.LastAttemptAt && (now - existing.LastAttemptAt) <= BurstWindowSeconds;
+            if (currentlyLocked || withinBurst)
+            {
+                _entries[targetId] = new TargetLockout(now, now + LockoutSeconds);
+                return true;
+            }
+        }
+
+        _entries[targetId] = new TargetLockout(now, double.NegativeInfinity);
+        return false;
+    }
+
+    public void Clear(ulong targetId)
+    {
+        if (targetId != 0 && targetId != ulong.MaxValue)
+            _entries.Remove(targetId);
+    }
+
+    public void PruneAndClearRevived(IReadOnlyList<WatchedMemberSnapshot>? members, double now)
+    {
+        if (_entries.Count == 0)
+            return;
+
+        Dictionary<ulong, WatchedMemberSnapshot>? byId = null;
+        if (members is not null)
+        {
+            byId = new Dictionary<ulong, WatchedMemberSnapshot>(members.Count);
+            for (int i = 0; i < members.Count; i++)
+            {
+                var m = members[i];
+                if (m is not null && m.Id != 0)
+                    byId[m.Id] = m;
+            }
+        }
+
+        List<ulong>? toRemove = null;
+        foreach (var kv in _entries)
+        {
+            ulong id = kv.Key;
+            TargetLockout entry = kv.Value;
+
+            bool expired = double.IsFinite(now)
+                && now >= entry.LockedUntil
+                && (now < entry.LastAttemptAt || (now - entry.LastAttemptAt) > BurstWindowSeconds);
+
+            bool remove = expired;
+            if (!remove && byId is not null)
+            {
+                if (!byId.TryGetValue(id, out var member))
+                {
+                    remove = true;
+                }
+                else if (!member.IsTrulyDead && !member.IsDeadOrDown && member.HitPoints > 0)
+                {
+                    remove = true;
+                }
+            }
+
+            if (remove)
+            {
+                toRemove ??= new List<ulong>();
+                toRemove.Add(id);
+            }
+        }
+
+        if (toRemove is not null)
+        {
+            for (int i = 0; i < toRemove.Count; i++)
+                _entries.Remove(toRemove[i]);
+        }
+    }
+
+    public void Reset() => _entries.Clear();
 }
 
 internal sealed record AlertBannerView(

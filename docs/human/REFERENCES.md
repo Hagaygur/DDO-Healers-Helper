@@ -8,7 +8,7 @@ External pages can change; the pinned binaries (`VoK.Sdk.dll` `4.2.1.0` + `Dunge
 | --- | --- | --- |
 | DH 4 installation & FAQ | [Dungeon Helper](https://dungeonhelper.com/) | Host requirements and DH 4 plugin installation |
 | DH 5 Beta portal | [Dungeon Helper Beta](https://beta.dungeonhelper.com/) | DH 5 release notes, DX10/11 rules, and trust-gate docs |
-| DH 5 SDK 5.3.0 docs | [SDK 5.3.0 Reference](http://sdk.dungeonhelper.com/5.3.0/) | `IPlugin`, `IDdoGameDataProvider`, `InvokeHotbar`, `ImGuiNET` |
+| DH 5 SDK 5.3.0 docs | [SDK 5.3.0 Reference](http://sdk.dungeonhelper.com/5.3.0/) | `IPlugin`, `IDdoGameDataProvider`, `InvokeHotbar`, `InvokeAction`, `UpdateProperties`, `ImGuiNET` |
 | SDK NuGet package | [VoK.Sdk 5.3.0](https://www.nuget.org/packages/VoK.Sdk/5.3.0) | Pinned DH 5 NuGet archive verified by `ci/sdk-lock.json` |
 | DH 5 reference plugin | [Aligner on GitLab](https://gitlab.com/VaultOfKundarak/aligner) | Official DH 5 `net10.0` `x64` packaging and manifest reference |
 | Capture exclusion & layered HUD | [SetWindowDisplayAffinity](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowdisplayaffinity) / [UpdateLayeredWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-updatelayeredwindow) | DH 4 `WDA_EXCLUDEFROMCAPTURE` (`0x11`) and 32bpp DIB rendering |
