@@ -11,6 +11,8 @@ namespace VoK.HealersHelper;
 [PluginIcon("Icon.png")]
 public sealed class Dh5Plugin : IPlugin
 {
+    public const string UpdateSourceUrl = "https://github.com/Hagaygur/DDO-Healers-Helper/releases/latest/download/plugin.metadata";
+
     private Dh5HealerEngine? _engine;
     private Dh5HealersHelperUi? _ui;
     private string _settingsFolder = DefaultSettingsFolder();

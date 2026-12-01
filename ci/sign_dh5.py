@@ -15,6 +15,7 @@ PLUGIN_NAME = 'Healers Helper'
 PLUGIN_ID = '54b48548-05ff-48cf-bce1-c6270e3d4a3f'
 ASSEMBLY_BASE = 'VoK.HealersHelper'
 DEFAULT_PRODUCT_URL = 'https://github.com/Hagaygur/DDO-Healers-Helper'
+DEFAULT_UPDATE_SOURCE = f'{DEFAULT_PRODUCT_URL}/releases/latest/download/plugin.metadata'
 
 
 def find_openssl():
@@ -118,7 +119,7 @@ def package_dh5(
     entitlement_path,
     entitlement_sig_path,
     product_url=DEFAULT_PRODUCT_URL,
-    update_source='',
+    update_source=DEFAULT_UPDATE_SOURCE,
     key_file=None,
     allow_unsigned=False,
 ):
@@ -288,7 +289,7 @@ def main():
     parser.add_argument('--entitlement', type=Path, default=ci_dir / f'{PLUGIN_NAME}.entitlement')
     parser.add_argument('--entitlement-sig', type=Path, default=ci_dir / f'{PLUGIN_NAME}.entitlement.sig')
     parser.add_argument('--product-url', default=DEFAULT_PRODUCT_URL)
-    parser.add_argument('--update-source', default='')
+    parser.add_argument('--update-source', default=DEFAULT_UPDATE_SOURCE)
     parser.add_argument('--key-file', default=None)
     parser.add_argument('--allow-unsigned', action='store_true')
     args = parser.parse_args()

@@ -190,6 +190,7 @@ jobs:
             dist/*-dh4-plugin.zip
             dist/*-dh5-plugin.zip
             dist/*-source.zip
+            dist/plugin.metadata
             dist/contracts.json
             dist/version.json
             dist/SHA256SUMS.txt

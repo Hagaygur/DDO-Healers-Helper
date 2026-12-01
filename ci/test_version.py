@@ -1,4 +1,5 @@
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -9,7 +10,14 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from package import SOURCE_DIRECTORIES, SOURCE_ROOT_FILES, is_forbidden_source_path
+from package import (
+    PRODUCT_INFO_URL,
+    SOURCE_DIRECTORIES,
+    SOURCE_ROOT_FILES,
+    UPDATE_SOURCE_URL,
+    is_forbidden_source_path,
+    write_update_metadata,
+)
 from version import bump, classify, code_changed, commit_level
 
 
@@ -306,6 +314,36 @@ class CodeReleaseTests(unittest.TestCase):
 
         self.assertIn('### Gamification options explainer', readme)
         self.assertIn('## Release history', readme)
+
+    def test_write_update_metadata_emits_valid_dh5_feed(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            fake_zip = root / 'HealersHelper-1.6.1-dh5-plugin.zip'
+            payload_bytes = b'dh5-plugin-zip-test-payload'
+            fake_zip.write_bytes(payload_bytes)
+            expected_sha512 = hashlib.sha512(payload_bytes).hexdigest().upper()
+            out_path = root / 'dist' / 'plugin.metadata'
+
+            returned = write_update_metadata(fake_zip, '1.6.1', output_path=out_path)
+            self.assertEqual(returned, out_path)
+            data = json.loads(out_path.read_text(encoding='utf-8'))
+
+            self.assertEqual(data['PluginName'], 'Healers Helper')
+            self.assertEqual(data['ProductInfoUrl'], PRODUCT_INFO_URL)
+            self.assertEqual(data['UpdateSource'], UPDATE_SOURCE_URL)
+            self.assertEqual(data['CurrentVersion'], '1.6.1.0')
+            self.assertEqual(data['Sequence'], 0)
+            self.assertIsNone(data['MinimumVersion'])
+            self.assertEqual(len(data['AllowedVersions']), 1)
+            entry = data['AllowedVersions'][0]
+            self.assertEqual(entry['Version'], '1.6.1.0')
+            self.assertEqual(
+                entry['Url'],
+                'https://github.com/Hagaygur/DDO-Healers-Helper/releases/download/v1.6.1/HealersHelper-1.6.1-dh5-plugin.zip',
+            )
+            self.assertEqual(entry['Checksum'], expected_sha512)
+            self.assertEqual(len(entry['Checksum']), 128)
+            self.assertRegex(entry['Checksum'], r'^[0-9A-F]{128}$')
 
 
 if __name__ == '__main__':

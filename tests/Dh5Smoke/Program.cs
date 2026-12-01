@@ -23,6 +23,7 @@ internal static class Program
     private const string ExpectedPluginName = "Healers Helper";
     private const string ExpectedAuthor = "Warned";
     private const string ExpectedAssemblyName = "VoK.HealersHelper";
+    private const string ExpectedUpdateSourceUrl = "https://github.com/Hagaygur/DDO-Healers-Helper/releases/latest/download/plugin.metadata";
     private const uint LifeStatePropertyId = 0x10000E0Cu;
     private const uint SoulStonePropertyId = 0x10001868u;
     private const uint IncapacitatedBonusPropertyId = 0x10008250u;
@@ -179,9 +180,12 @@ internal static class Program
         {
             var root = metaDoc.RootElement;
             string pluginName = root.GetProperty("PluginName").GetString() ?? "";
+            string updateSource = root.GetProperty("UpdateSource").GetString() ?? "";
             string curVer = root.GetProperty("CurrentVersion").GetString() ?? "";
             if (pluginName != ExpectedPluginName)
                 throw new Exception($"plugin.metadata PluginName mismatch: expected '{ExpectedPluginName}', got '{pluginName}'");
+            if (updateSource != ExpectedUpdateSourceUrl)
+                throw new Exception($"plugin.metadata UpdateSource mismatch: expected '{ExpectedUpdateSourceUrl}', got '{updateSource}'");
             if (string.IsNullOrWhiteSpace(curVer))
                 throw new Exception("plugin.metadata CurrentVersion is empty");
             bool allowedHasCurrent = root.GetProperty("AllowedVersions").EnumerateArray()
