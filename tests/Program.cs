@@ -2098,8 +2098,63 @@ internal static class Program
         Assert(tracker.Evaluate(entry1, meta1, currentSelfSp: 100, now: 34.0).IsReady,
             "PruneExpiredLocal clears expired local cooldowns");
 
+        // 4. Per-hotbar-slot item charge & scroll stack observations (Charges/MaxCharges/Inventory_Quantity).
+        var scrollEntry = new QuickCastEntry(5, 1, 0, "Scroll of Raise Dead", 0.0, true);
+        var backupEntry = new QuickCastEntry(5, 2, 0, "Scroll of Heal", 0.0, true);
+        tracker.UpdateServerSnapshot(
+            serverTimestamp: 1020.0,
+            timerExpiries: null,
+            chargeObservations: null,
+            hydrationSucceeded: true,
+            now: 35.0,
+            hotbarItemCharges: new Dictionary<(int Bar1, int Slot1), int?>
+            {
+                [(5, 1)] = 3,
+                [(5, 2)] = 12
+            });
+        var rScroll3 = tracker.Evaluate(scrollEntry, null, currentSelfSp: 100, now: 35.0);
+        var rBackup12 = tracker.Evaluate(backupEntry, null, currentSelfSp: 100, now: 35.0);
+        Assert(rScroll3.IsReady && rScroll3.RemainingCharges == 3 && rScroll3.FormatBadge() == "READY (3)"
+               && rBackup12.IsReady && rBackup12.RemainingCharges == 12 && rBackup12.FormatBadge() == "READY (12)",
+            "hotbar item charge/stack observations report Ready with exact remaining count per slot");
+
+        // Depleting slot (5, 1) to 0 marks NoCharges without affecting slot (5, 2) or direct entries.
+        tracker.UpdateServerSnapshot(
+            serverTimestamp: 1021.0,
+            timerExpiries: null,
+            chargeObservations: null,
+            hydrationSucceeded: true,
+            now: 36.0,
+            hotbarItemCharges: new Dictionary<(int Bar1, int Slot1), int?>
+            {
+                [(5, 1)] = 0,
+                [(5, 2)] = 12
+            });
+        var rScrollDepleted = tracker.Evaluate(scrollEntry, null, currentSelfSp: 100, now: 36.0);
+        Assert(rScrollDepleted.State == QuickCastReadinessState.NoCharges && !rScrollDepleted.IsReady && rScrollDepleted.FormatBadge() == "0 CHG"
+               && tracker.Evaluate(backupEntry, null, currentSelfSp: 100, now: 36.0).IsReady,
+            "depleted hotbar item (0 charges/stack) marks NoCharges on that slot while backup slot stays Ready");
+
+        // Null hotbarItemCharges parameter (e.g. post-cast timer update) preserves existing item charge map,
+        // while ClearHotbarSlot or an empty non-null map clears stale slots once the item is removed/replaced.
+        tracker.UpdateServerSnapshot(1022.0, null, null, true, 37.0, hotbarItemCharges: null);
+        Assert(tracker.Evaluate(scrollEntry, null, currentSelfSp: 100, now: 37.0).State == QuickCastReadinessState.NoCharges,
+            "null hotbarItemCharges update preserves prior hotbar item charge observations");
+
+        tracker.RecordLocalUse(5, 1, 0x70001111u, 6.0, 37.0);
+        tracker.ClearHotbarSlot(5, 1);
+        var swappedEntry = new QuickCastEntry(5, 1, 0x70001111u, "Old Wand", 0.0, true);
+        var swappedMeta = new ResolvedActionMetadata(0x70002222u, 0x70002222u, "New Scroll", Array.Empty<uint>(), null, 6.0, 0, true, false, false);
+        Assert(tracker.Evaluate(swappedEntry, swappedMeta, currentSelfSp: 100, now: 37.5).IsReady
+               && tracker.Evaluate(backupEntry, null, currentSelfSp: 100, now: 37.5).RemainingCharges == 12,
+            "ClearHotbarSlot clears stale 0 CHG and slot lockout on swapped slot while live meta.InputDid overrides stale entry.ActionDid");
+
+        tracker.UpdateServerSnapshot(1023.0, null, null, true, 38.0, hotbarItemCharges: new Dictionary<(int, int), int?>());
+        Assert(tracker.Evaluate(backupEntry, null, currentSelfSp: 100, now: 38.0).RemainingCharges is null,
+            "non-null hotbarItemCharges snapshot clears stale item charge state when slot no longer maps to an item");
+
         tracker.Reset();
-        Assert(tracker.Evaluate(entry2, meta2, currentSelfSp: 100, now: 35.0).IsReady,
+        Assert(tracker.Evaluate(entry2, meta2, currentSelfSp: 100, now: 39.0).IsReady,
             "Reset clears server timers, local cooldowns, and charge history");
     }
 

@@ -448,6 +448,7 @@ internal sealed class QuickCastCooldownTracker
     private readonly Dictionary<uint, double> _localActionUntil = new();
     private readonly Dictionary<uint, double> _serverTimerExpiry = new();
     private readonly Dictionary<uint, int> _chargeValues = new();
+    private readonly Dictionary<(int Bar1, int Slot1), int> _hotbarItemCharges = new();
     private readonly HashSet<uint> _everPositiveChargeProps = new();
 
     private double _lastServerTimestamp;
@@ -480,7 +481,8 @@ internal sealed class QuickCastCooldownTracker
         IReadOnlyDictionary<uint, double>? timerExpiries,
         IReadOnlyDictionary<uint, int?>? chargeObservations,
         bool hydrationSucceeded,
-        double now)
+        double now,
+        IReadOnlyDictionary<(int Bar1, int Slot1), int?>? hotbarItemCharges = null)
     {
         if (double.IsFinite(serverTimestamp) && serverTimestamp > 0.0)
         {
@@ -517,6 +519,18 @@ internal sealed class QuickCastCooldownTracker
                 }
             }
         }
+
+        if (hotbarItemCharges is not null)
+        {
+            _hotbarItemCharges.Clear();
+            foreach (var kv in hotbarItemCharges)
+            {
+                if (kv.Key.Bar1 is >= 1 and <= 20 && kv.Key.Slot1 is >= 1 and <= 10 && kv.Value is int itemCount)
+                {
+                    _hotbarItemCharges[kv.Key] = itemCount;
+                }
+            }
+        }
     }
 
     public QuickCastReadiness Evaluate(
@@ -541,15 +555,19 @@ internal sealed class QuickCastCooldownTracker
                 remainingCd = Math.Max(remainingCd, hbUntil - now);
             }
 
-            if (entry.ActionDid > 0
-                && _localActionUntil.TryGetValue(entry.ActionDid, out double actUntil)
+            uint effectiveActionDid = (entry.IsHotbar && meta is { InputDid: > 0 })
+                ? meta.InputDid
+                : entry.ActionDid;
+
+            if (effectiveActionDid > 0
+                && _localActionUntil.TryGetValue(effectiveActionDid, out double actUntil)
                 && actUntil > now)
             {
                 remainingCd = Math.Max(remainingCd, actUntil - now);
             }
 
             if (meta is { ResolvedActionDid: > 0 }
-                && meta.ResolvedActionDid != entry.ActionDid
+                && meta.ResolvedActionDid != effectiveActionDid
                 && _localActionUntil.TryGetValue(meta.ResolvedActionDid, out double resUntil)
                 && resUntil > now)
             {
@@ -586,6 +604,19 @@ internal sealed class QuickCastCooldownTracker
                     remainingCd > ServerCooldownEpsilonSeconds ? remainingCd : 0.0,
                     0,
                     meta.SpCost > 0 ? meta.SpCost : null);
+            }
+        }
+
+        if (entry.IsHotbar && _hotbarItemCharges.TryGetValue((entry.Hotbar, entry.Slot), out int itemCharges))
+        {
+            observedCharges = observedCharges.HasValue ? Math.Min(observedCharges.Value, itemCharges) : itemCharges;
+            if (itemCharges <= 0)
+            {
+                return new QuickCastReadiness(
+                    QuickCastReadinessState.NoCharges,
+                    remainingCd > ServerCooldownEpsilonSeconds ? remainingCd : 0.0,
+                    0,
+                    meta is { SpCost: > 0 } ? meta.SpCost : null);
             }
         }
 
@@ -656,12 +687,22 @@ internal sealed class QuickCastCooldownTracker
         }
     }
 
+    public void ClearHotbarSlot(int bar1, int slot1)
+    {
+        if (bar1 is < 1 or > 20 || slot1 is < 1 or > 10)
+            return;
+        var key = (bar1, slot1);
+        _hotbarItemCharges.Remove(key);
+        _localHotbarUntil.Remove(key);
+    }
+
     public void Reset()
     {
         _localHotbarUntil.Clear();
         _localActionUntil.Clear();
         _serverTimerExpiry.Clear();
         _chargeValues.Clear();
+        _hotbarItemCharges.Clear();
         _everPositiveChargeProps.Clear();
         _lastServerTimestamp = 0.0;
         _lastServerSampleMono = 0.0;

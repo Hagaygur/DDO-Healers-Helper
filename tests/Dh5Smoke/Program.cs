@@ -1827,6 +1827,534 @@ internal static class Program
             }
             Console.WriteLine("PASS Scenario M: Raid HUD X-close persistence, live empty-name display, ICharacter spell harvest + IsHarmful heal keep + 0x0000011C Res Scroll equip+cast, per-spell Metamagics auto-bind, & Pos/Neg/Rep channel routing");
 
+            // Scenario N: v1.7.1 Blind Runtime Checks:
+            //   (N1) Hotbar ItemIid > 0 && ReferenceDid == 0 item/scroll/wand/clicky resolution, steady-state
+            //        0x10001AE9 cooldown timer hydration without manual Scan, charge/quantity/deleted skip to backup,
+            //        and ScanBuildAbilitiesAsync real name + Non-Harmful Only + "scroll"/"raise"/"heal" search!
+            //   (N2) Multi-selector spells (0x100011AD Spell_Array -> 0x10002CB2 Spell_Choice_Array -> 0x100011CB
+            //        and 0x10002CB1 Spell_Selector -> 0x100011CB) resolve CooldownTimerPropIds & BaseCooldownSeconds!
+            //   (N3) Passive self-cast UpdateAsync cooldown timer learning discovers & enforces timers for
+            //        abilities with 0 static .dat timers (both Quick-Cast dispatch & manual OnHotbarUsage) while
+            //        ignoring pre-existing unrelated active cooldown timers!
+            const ulong scrollRaiseItemIid = 0x88000001UL;
+            const ulong wandHealItemIid = 0x88000002UL;
+            const ulong scrollHealItemIid = 0x88000003UL;
+            const uint nScrollRaiseWeenieDid = 0x76005368u; // Intentionally NOT registered in _weenies to test WeeniePropertyCollection!
+            const uint nScrollRaiseUsageDid = 0x76002E22u;
+            const uint nWandWeenieDid = 0x76009001u;
+            const uint nWandUsageDid = 0x76009002u;
+            const uint nScrollHealWeenieDid = 0x76009003u;
+            const uint nWandTimerProp = 0x10001EF2u;
+            const uint nBackupHealDid = 0x76009099u;
+            const uint nBackupRaiseDid = 0x76009098u;
+
+            mock.RegisterWeenie(nScrollRaiseUsageDid, "", new Dictionary<uint, object>
+            {
+                [0x10001DC6u] = resScrollTimerProp,
+                [0x10001DCCu] = 6.0,
+                [0x10000FC0u] = true // Effect_CanBeAppliedToTheDead
+            });
+            mock.RegisterWeenie(nWandUsageDid, "", new Dictionary<uint, object>
+            {
+                [0x10001DC6u] = nWandTimerProp,
+                [0x10001DCCu] = 1.5
+            });
+            mock.RegisterWeenie(nBackupHealDid, "Backup Heal", new Dictionary<uint, object>
+            {
+                [0x10001AE6u] = true,
+                [0x10001DCBu] = 2.0
+            });
+            mock.RegisterWeenie(nBackupRaiseDid, "Backup Raise", new Dictionary<uint, object>
+            {
+                [0x10001AE6u] = true,
+                [0x10000FC0u] = true,
+                [0x10001DCBu] = 3.0
+            });
+
+            var scrollRaiseItem = new MockItemEntity
+            {
+                Id = scrollRaiseItemIid,
+                WeenieId = nScrollRaiseWeenieDid,
+                WeenieName = "Fallback Raise Name",
+                Name = "Scroll Entity",
+                WeenieProps = new Dictionary<uint, object>
+                {
+                    [0x0000011Cu] = "Scroll of Raise Dead",
+                    [0x100019FCu] = true,
+                    [0x10001AE9u] = nScrollRaiseUsageDid
+                },
+                InstanceIntProps = new Dictionary<uint, int>
+                {
+                    [0x10000026u] = 4 // Inventory_Quantity = 4
+                }
+            };
+            var wandHealItem = new MockItemEntity
+            {
+                Id = wandHealItemIid,
+                WeenieId = nWandWeenieDid,
+                WeenieName = "Wand of Cure Serious Wounds",
+                Name = "Wand of Cure Serious Wounds",
+                WeenieProps = new Dictionary<uint, object>
+                {
+                    [0x10001AE9u] = nWandUsageDid
+                },
+                InstanceIntProps = new Dictionary<uint, int>
+                {
+                    [0x100018E4u] = 2,  // Charges = 2
+                    [0x100018ECu] = 50  // MaxCharges = 50
+                }
+            };
+            var scrollHealItem = new MockItemEntity
+            {
+                Id = scrollHealItemIid,
+                WeenieId = nScrollHealWeenieDid,
+                WeenieName = "Scroll of Heal",
+                Name = "Scroll of Heal",
+                WeenieProps = new Dictionary<uint, object>
+                {
+                    [0x0000011Cu] = "Scroll of Heal",
+                    [0x10001AE9u] = nScrollRaiseUsageDid
+                },
+                InstanceIntProps = new Dictionary<uint, int>
+                {
+                    [0x10000026u] = 5 // Inventory_Quantity = 5
+                }
+            };
+            mock.RegisterItemEntity(scrollRaiseItem);
+            mock.RegisterItemEntity(wandHealItem);
+            mock.RegisterItemEntity(scrollHealItem);
+
+            // Place all 3 inventory items on Bar 7 with ReferenceDid == 0 && ItemIid > 0 (ShortcutType == 2)!
+            mock.HotbarSlots.Clear();
+            mock.HotbarSlots.Add(new MockHotbarSlot(Bar0: 6, Slot0: 0, RefDid: 0u, ItemIid: scrollRaiseItemIid, ShortcutType: 2)); // B7S1 Scroll of Raise Dead
+            mock.HotbarSlots.Add(new MockHotbarSlot(Bar0: 6, Slot0: 1, RefDid: 0u, ItemIid: wandHealItemIid, ShortcutType: 2));    // B7S2 Wand of Cure Serious Wounds
+            mock.HotbarSlots.Add(new MockHotbarSlot(Bar0: 6, Slot0: 2, RefDid: 0u, ItemIid: scrollHealItemIid, ShortcutType: 2));  // B7S3 Scroll of Heal
+            mock.HotbarSlots.Add(new MockHotbarSlot(Bar0: 6, Slot0: 3, RefDid: nBackupRaiseDid, ItemIid: 0UL, ShortcutType: 1));   // B7S4 Backup Raise
+            mock.HotbarSlots.Add(new MockHotbarSlot(Bar0: 6, Slot0: 4, RefDid: nBackupHealDid, ItemIid: 0UL, ShortcutType: 1));    // B7S5 Backup Heal
+
+            // Configure Quick-Heal & Quick-Raise rotations with empty Names & ActionDid=0 WITHOUT calling ScanBuildAbilitiesAsync!
+            Array nHealArr = Array.CreateInstance(scrollQcEntryType, 3);
+            nHealArr.SetValue(Activator.CreateInstance(scrollQcEntryType, 7, 2, 0u, "", 0.0, true), 0); // B7S2 Wand
+            nHealArr.SetValue(Activator.CreateInstance(scrollQcEntryType, 7, 3, 0u, "", 0.0, true), 1); // B7S3 Scroll of Heal
+            nHealArr.SetValue(Activator.CreateInstance(scrollQcEntryType, 7, 5, 0u, "Backup Heal", 0.0, true), 2);
+            Array nRaiseArr = Array.CreateInstance(scrollQcEntryType, 2);
+            nRaiseArr.SetValue(Activator.CreateInstance(scrollQcEntryType, 7, 1, 0u, "", 0.0, true), 0); // B7S1 Scroll of Raise Dead
+            nRaiseArr.SetValue(Activator.CreateInstance(scrollQcEntryType, 7, 4, 0u, "Backup Raise", 0.0, true), 1);
+
+            object nSettings = getSettingsMethod.Invoke(engine, null)!;
+            nSettings.GetType().GetProperty("QuickHealPriority")!.SetValue(nSettings, nHealArr);
+            nSettings.GetType().GetProperty("QuickRaisePriority")!.SetValue(nSettings, nRaiseArr);
+            saveSettingsMethod.Invoke(engine, new[] { nSettings });
+
+            var nInjured = new MockActor { Id = 0x0200000000000501UL, Name = "ScrollTarget", HitPoints = 50, MaxHitPoints = 300, LifeStateValue = mock.LifeStateAlive, PositiveHealingMultiplier = 1f, Position = new Vector3(5f, 0f, 0f) };
+            mock.SetPartyMembers([nInjured]);
+            mock.ServerTimestamp = 2000.0;
+            mock.Self.DoubleProps[resScrollTimerProp] = 0.0;
+            mock.Self.DoubleProps[nWandTimerProp] = 0.0;
+            mock.SelfUpdatePropertiesCalls.Clear();
+            scrollRaiseItem.UpdatePropertiesCalls.Clear();
+            wandHealItem.UpdatePropertiesCalls.Clear();
+            scrollHealItem.UpdatePropertiesCalls.Clear();
+
+            // Run steady-state tick WITHOUT ever calling ScanBuildAbilitiesAsync!
+            await (Task)tickOnce.Invoke(engine, null)!;
+
+            if (mock.SelfUpdatePropertiesCalls.Count != 1
+                || !mock.SelfUpdatePropertiesCalls[0].Contains(resScrollTimerProp)
+                || !mock.SelfUpdatePropertiesCalls[0].Contains(nWandTimerProp))
+            {
+                throw new Exception($"Scenario N1: Steady-state tick without Scan did not resolve & hydrate 0x10001AE9 scroll/wand cooldown timers on Self (calls={mock.SelfUpdatePropertiesCalls.Count})");
+            }
+            if (wandHealItem.UpdatePropertiesCalls.Count != 1
+                || !wandHealItem.UpdatePropertiesCalls[0].Contains(0x10000026u)
+                || !wandHealItem.UpdatePropertiesCalls[0].Contains(0x100018E4u)
+                || !wandHealItem.UpdatePropertiesCalls[0].Contains(0x100018ECu))
+            {
+                throw new Exception("Scenario N1: Steady-state tick did not hydrate item charge/quantity props [0x10000026, 0x100018E4, 0x100018EC]");
+            }
+
+            MethodInfo resolveDisplayNameMethod = engineType.GetMethod("ResolveEntryDisplayName", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!;
+            string nScrollDisplayName = (string)resolveDisplayNameMethod.Invoke(engine, [nRaiseArr.GetValue(0)!])!;
+            if (nScrollDisplayName != "Scroll of Raise Dead (B7:S1)")
+                throw new Exception($"Scenario N1: Expected 'Scroll of Raise Dead (B7:S1)' from ItemIid without Scan, got '{nScrollDisplayName}'");
+
+            object nReadySnap = getReadinessMethod.Invoke(engine, null)!;
+            Array nHealReadiness = (Array)nReadySnap.GetType().GetProperty("HealReadiness")!.GetValue(nReadySnap)!;
+            string wandBadge = (string)nHealReadiness.GetValue(0)!.GetType().GetMethod("FormatBadge")!.Invoke(nHealReadiness.GetValue(0), null)!;
+            string scrollHealBadge = (string)nHealReadiness.GetValue(1)!.GetType().GetMethod("FormatBadge")!.Invoke(nHealReadiness.GetValue(1), null)!;
+            if (wandBadge != "READY (2)" || scrollHealBadge != "READY (5)")
+                throw new Exception($"Scenario N1: Expected item badges 'READY (2)' and 'READY (5)', got '{wandBadge}' / '{scrollHealBadge}'");
+
+            // Deplete BOTH Wand (Charges == 0) AND Scroll of Heal (Inventory_Quantity == 0) -> Quick-Heal must skip to #3 Backup Heal (B7S5)!
+            wandHealItem.InstanceIntProps[0x100018E4u] = 0;
+            scrollHealItem.InstanceIntProps[0x10000026u] = 0;
+            await (Task)tickOnce.Invoke(engine, null)!;
+            mock.InvokeHotbarCalls.Clear();
+            await mock.InvokeChatCommandAsync("hh", "heal");
+            if (mock.InvokeHotbarCalls.Count != 1 || mock.InvokeHotbarCalls[0] != (6u, 4u, nInjured.Id))
+                throw new Exception($"Scenario N1: Depleted Wand (Charges=0) & Scroll (Quantity=0) must fall through to #3 Backup Heal (B7S5), got: {string.Join(", ", mock.InvokeHotbarCalls)}");
+
+            // Mark Scroll of Raise Dead entity IsDeleted=true -> Dead ally Quick-Raise must skip #1 B7S1 and cast #2 Backup Raise (B7S4)!
+            var nDead = new MockActor { Id = 0x0200000000000502UL, Name = "DeadScrollTarget", HitPoints = -50, MaxHitPoints = 300, LifeStateValue = mock.LifeStateDead, ResurrectWarded = 0, Position = new Vector3(5f, 0f, 0f) };
+            mock.SetPartyMembers([nDead]);
+            scrollRaiseItem.IsDeleted = true;
+            await (Task)tickOnce.Invoke(engine, null)!;
+            mock.InvokeHotbarCalls.Clear();
+            await mock.InvokeChatCommandAsync("hh", "heal");
+            if (mock.InvokeHotbarCalls.Count != 1 || mock.InvokeHotbarCalls[0] != (6u, 3u, nDead.Id))
+                throw new Exception($"Scenario N1: Deleted Scroll of Raise Dead entity must fall through to #2 Backup Raise (B7S4), got: {string.Join(", ", mock.InvokeHotbarCalls)}");
+
+            // ScanBuildAbilitiesAsync with ItemIid > 0 && ReferenceDid == 0 resolves real item names & passes Non-Harmful + "scroll"/"raise"/"heal" searches!
+            scrollRaiseItem.IsDeleted = false;
+            Array scannedN = (Array)(await InvokeGenericTaskAsObjectAsync(scanBuildMethod, engine))!;
+            var scannedNList = scannedN.Cast<object>().ToList();
+            bool hasNoGenericHotbarItem = !scannedNList.Any(e => ((string)e.GetType().GetProperty("Name")!.GetValue(e)!).StartsWith("Hotbar Item (B7", StringComparison.Ordinal));
+            Array scrollSearch = (Array)filterAbilitiesMethod.Invoke(null, [scannedN, "scroll", 0, true])!;
+            Array raiseSearch = (Array)filterAbilitiesMethod.Invoke(null, [scannedN, "raise", 0, true])!;
+            Array healScrollSearch = (Array)filterAbilitiesMethod.Invoke(null, [scannedN, "scroll heal", 0, true])!;
+            var scrollSearchNames = scrollSearch.Cast<object>().Select(e => (string)e.GetType().GetProperty("Name")!.GetValue(e)!).ToList();
+            if (!hasNoGenericHotbarItem
+                || !scrollSearchNames.Contains("Scroll of Raise Dead")
+                || !scrollSearchNames.Contains("Scroll of Heal")
+                || raiseSearch.Length < 1
+                || healScrollSearch.Length < 1)
+            {
+                throw new Exception($"Scenario N1: ScanBuildAbilitiesAsync ItemIid resolution failed (noGeneric={hasNoGenericHotbarItem}, scrollNames=[{string.Join(", ", scrollSearchNames)}])");
+            }
+
+            // (N1b) Critical checks:
+            //   1. Un-stacked equippable gear clicky lacking 0x10000026 (null) & 0x100018E4 (null) (even with static
+            //      Weenie template MaxCharges=0 / Quantity=0) MUST be Ready (RemainingCharges == null, "READY"), NOT 0 CHG!
+            //   2. Transient null GetEntityAsync(itemIid) on tick 1 must NOT permanently negative-cache 0u!
+            //   3. Moving a DIFFERENT wand/scroll into the SAME (Bar, Slot) via OnHotbarChange immediately clears stale
+            //      0 CHG and updates _hotbarDidMap[(bar, slot)] + charges + cooldown timer to the NEW item!
+            const ulong gearClickyIid = 0x88000010UL;
+            const ulong freshWandIid = 0x88000011UL;
+            const uint gearClickyWeenieDid = 0x76009010u;
+            const uint gearClickyUsageDid = 0x76009015u;
+            const uint freshWandWeenieDid = 0x76009011u;
+            const uint freshWandUsageDid = 0x76009012u;
+            const uint freshWandTimerProp = 0x1000DF11u;
+
+            mock.RegisterWeenie(gearClickyUsageDid, "", new Dictionary<uint, object>
+            {
+                [0x10001AE6u] = true,
+                [0x10001DCBu] = 2.0
+            });
+            mock.RegisterWeenie(freshWandUsageDid, "", new Dictionary<uint, object>
+            {
+                [0x10001DCAu] = freshWandTimerProp,
+                [0x10001DCBu] = 2.5
+            });
+            var gearClickyItem = new MockItemEntity
+            {
+                Id = gearClickyIid,
+                WeenieId = gearClickyWeenieDid,
+                WeenieName = "Cloak of Healing",
+                Name = "Cloak of Healing",
+                WeenieProps = new Dictionary<uint, object>
+                {
+                    [0x0000011Cu] = "Cloak of Healing",
+                    [0x10001AE9u] = gearClickyUsageDid,
+                    [0x100018ECu] = 0, // MaxCharges = 0 (unlimited / non-charge clicky)
+                    [0x10000026u] = 0  // Static template 0 must NEVER fool dynamic instance check!
+                },
+                InstanceIntProps = new Dictionary<uint, int>() // Lacks 0x10000026 & lacks 0x100018E4!
+            };
+            var freshWandItem = new MockItemEntity
+            {
+                Id = freshWandIid,
+                WeenieId = freshWandWeenieDid,
+                WeenieName = "Wand of Heal",
+                Name = "Wand of Heal",
+                WeenieProps = new Dictionary<uint, object>
+                {
+                    [0x0000011Cu] = "Wand of Heal",
+                    [0x10001AE9u] = freshWandUsageDid
+                },
+                InstanceIntProps = new Dictionary<uint, int>
+                {
+                    [0x100018E4u] = 9,
+                    [0x100018ECu] = 50
+                }
+            };
+            // Intentionally do NOT register gearClickyItem on tick 1 to simulate transient null GetEntityAsync(itemIid)!
+            mock.RegisterItemEntity(freshWandItem);
+            mock.HotbarSlots.RemoveAll(s => s.Bar0 == 6 && s.Slot0 == 5);
+            mock.HotbarSlots.Add(new MockHotbarSlot(Bar0: 6, Slot0: 5, RefDid: 0u, ItemIid: gearClickyIid, ShortcutType: 2)); // B7S6 Cloak
+
+            // Configure B7S2 with stale ActionDid=nWandWeenieDid (from old depleted wand!) and B7S6 with Cloak!
+            Array nSwapHealArr = Array.CreateInstance(scrollQcEntryType, 2);
+            nSwapHealArr.SetValue(Activator.CreateInstance(scrollQcEntryType, 7, 6, 0u, "", 0.0, true), 0);               // #1 B7S6 Cloak (transient null tick 1 -> Ready tick 2)
+            nSwapHealArr.SetValue(Activator.CreateInstance(scrollQcEntryType, 7, 2, nWandWeenieDid, "", 0.0, true), 1);   // #2 B7S2 (currently depleted wand -> will swap to freshWandIid!)
+            object nSwapSettings = getSettingsMethod.Invoke(engine, null)!;
+            nSwapSettings.GetType().GetProperty("QuickHealPriority")!.SetValue(nSwapSettings, nSwapHealArr);
+            saveSettingsMethod.Invoke(engine, new[] { nSwapSettings });
+
+            mock.SetPartyMembers([nInjured]);
+            await (Task)tickOnce.Invoke(engine, null)!; // Tick 1: gearClickyIid returns null transiently!
+
+            // Now gearClickyItem streams in on Tick 2 -> must NOT be negative-cached as 0u, and MUST be Ready (charges == null, "READY")!
+            mock.RegisterItemEntity(gearClickyItem);
+            await (Task)tickOnce.Invoke(engine, null)!;
+            object clickySnap = getReadinessMethod.Invoke(engine, null)!;
+            Array clickyHealReady = (Array)clickySnap.GetType().GetProperty("HealReadiness")!.GetValue(clickySnap)!;
+            object clickyR0 = clickyHealReady.GetValue(0)!;
+            string clickyBadge = (string)clickyR0.GetType().GetMethod("FormatBadge")!.Invoke(clickyR0, null)!;
+            int? clickyRemChg = (int?)clickyR0.GetType().GetProperty("RemainingCharges")!.GetValue(clickyR0);
+            string clickyDisp = (string)resolveDisplayNameMethod.Invoke(engine, [nSwapHealArr.GetValue(0)!])!;
+            string depletedSlot2Badge = (string)clickyHealReady.GetValue(1)!.GetType().GetMethod("FormatBadge")!.Invoke(clickyHealReady.GetValue(1), null)!;
+            if (clickyBadge != "READY" || clickyRemChg.HasValue || clickyDisp != "Cloak of Healing (B7:S6)" || depletedSlot2Badge != "0 CHG")
+                throw new Exception($"Scenario N1b: Un-stacked clicky / transient-null recovery failed (badge={clickyBadge}, chg={clickyRemChg}, name='{clickyDisp}', b7s2='{depletedSlot2Badge}')");
+
+            // Swap DIFFERENT wand (freshWandIid, 9 charges) into SAME slot B7S2 (Bar0=6, Slot0=1) and fire OnHotbarChange!
+            mock.HotbarSlots.RemoveAll(s => s.Bar0 == 6 && s.Slot0 == 1);
+            mock.HotbarSlots.Add(new MockHotbarSlot(Bar0: 6, Slot0: 1, RefDid: 0u, ItemIid: freshWandIid, ShortcutType: 2));
+            await mock.RaiseHotbarChangeAsync(bar0: 6, slot0: 1);
+
+            // Immediately after OnHotbarChange (even BEFORE next tick!), stale 0 CHG on B7S2 must already be cleared!
+            object postChangeSnap = getReadinessMethod.Invoke(engine, null)!;
+            Array postChangeHr = (Array)postChangeSnap.GetType().GetProperty("HealReadiness")!.GetValue(postChangeSnap)!;
+            string immediateSlot2Badge = (string)postChangeHr.GetValue(1)!.GetType().GetMethod("FormatBadge")!.Invoke(postChangeHr.GetValue(1), null)!;
+            if (immediateSlot2Badge == "0 CHG")
+                throw new Exception("Scenario N1c: OnHotbarChange did not immediately clear stale 0 CHG on swapped slot B7S2");
+
+            mock.Self.DoubleProps[freshWandTimerProp] = 0.0;
+            mock.SelfUpdatePropertiesCalls.Clear();
+            await (Task)tickOnce.Invoke(engine, null)!;
+            object swappedTickSnap = getReadinessMethod.Invoke(engine, null)!;
+            Array swappedTickHr = (Array)swappedTickSnap.GetType().GetProperty("HealReadiness")!.GetValue(swappedTickSnap)!;
+            string swappedSlot2Badge = (string)swappedTickHr.GetValue(1)!.GetType().GetMethod("FormatBadge")!.Invoke(swappedTickHr.GetValue(1), null)!;
+            string swappedSlot2Name = (string)resolveDisplayNameMethod.Invoke(engine, [nSwapHealArr.GetValue(1)!])!;
+            if (swappedSlot2Badge != "READY (9)"
+                || swappedSlot2Name != "Wand of Heal (B7:S2)"
+                || !mock.SelfUpdatePropertiesCalls[0].Contains(freshWandTimerProp))
+            {
+                throw new Exception($"Scenario N1c: Swapped item in same (Bar, Slot) stuck to old DID/charges (badge='{swappedSlot2Badge}', name='{swappedSlot2Name}')");
+            }
+            Console.WriteLine("PASS Scenario N1: Hotbar ItemIid>0&&RefDid==0 resolution, un-stacked clicky Ready (non-0 CHG), transient-null recovery, OnHotbarChange slot-swap, & Build Scanner search");
+
+            // (N2) Multi-Selector Spells: 0x100011AD Spell_Array -> 0x10002CB2 Spell_Choice_Array -> 0x100011CB & 0x10002CB1 Spell_Selector -> 0x100011CB
+            const uint multiResistDid = 0x76005E2Bu;
+            const uint multiSubSpellDid = 0x76006518u;
+            const uint multiChoiceDid = 0x76000300u;
+            const uint multiChoiceMasterDid = 0x76000301u;
+            const uint multiTimer1 = 0x1000AA01u;
+            const uint multiTimer2 = 0x10001DCEu;
+            const uint multiTimer3 = 0x10001DCFu;
+
+            mock.RegisterWeenie(multiResistDid, "Resist Energy", new Dictionary<uint, object>
+            {
+                [0x10001AE6u] = true,
+                [0x10001DCAu] = 0u,
+                [0x10001DC6u] = 0u,
+                [0x10001DC7u] = 0u,
+                [0x100011ADu] = new uint[] { multiSubSpellDid }
+            });
+            mock.RegisterWeenie(multiSubSpellDid, "", new Dictionary<uint, object>
+            {
+                [0x100011CBu] = multiResistDid, // cycle back to master (matches real DDO .dat!)
+                [0x10002CB2u] = new uint[] { multiChoiceDid }
+            });
+            mock.RegisterWeenie(multiChoiceDid, "", new Dictionary<uint, object>
+            {
+                [0x100011CBu] = multiChoiceMasterDid
+            });
+            mock.RegisterWeenie(multiChoiceMasterDid, "Resist Energy: Acid", new Dictionary<uint, object>
+            {
+                [0x10001DCAu] = multiTimer1,
+                [0x10001DC6u] = multiTimer2,
+                [0x10001DC7u] = multiTimer3,
+                [0x10001DCBu] = 4.5
+            });
+
+            const uint selectorChildDid = 0x76007001u;
+            const uint selectorParentDid = 0x76007002u;
+            const uint selectorMasterDid = 0x76007003u;
+            const uint selectorTimer1 = 0x1000BB01u;
+            mock.RegisterWeenie(selectorChildDid, "Elemental Selector Choice", new Dictionary<uint, object>
+            {
+                [0x10001AE6u] = true,
+                [0x10002CB1u] = selectorParentDid
+            });
+            mock.RegisterWeenie(selectorParentDid, "", new Dictionary<uint, object>
+            {
+                [0x100011CBu] = selectorMasterDid
+            });
+            mock.RegisterWeenie(selectorMasterDid, "Elemental Selector Master", new Dictionary<uint, object>
+            {
+                [0x10001DCAu] = selectorTimer1,
+                [0x10001DCBu] = 8.0
+            });
+
+            object multiMeta = resolveMetaMethod.Invoke(engine, [multiResistDid])!;
+            uint[] multiTimers = (uint[])multiMeta.GetType().GetProperty("CooldownTimerPropIds")!.GetValue(multiMeta)!;
+            double multiBaseCd = (double)multiMeta.GetType().GetProperty("BaseCooldownSeconds")!.GetValue(multiMeta)!;
+            uint multiResolvedDid = (uint)multiMeta.GetType().GetProperty("ResolvedActionDid")!.GetValue(multiMeta)!;
+            if (multiTimers.Length != 3 || !multiTimers.Contains(multiTimer1) || Math.Abs(multiBaseCd - 4.5) > 0.01 || multiResolvedDid != multiResistDid)
+                throw new Exception($"Scenario N2: Spell_Array -> Spell_Choice_Array -> Spell_Master resolution failed (timers={multiTimers.Length}, cd={multiBaseCd}, did=0x{multiResolvedDid:X})");
+
+            object selMeta = resolveMetaMethod.Invoke(engine, [selectorChildDid])!;
+            uint[] selTimers = (uint[])selMeta.GetType().GetProperty("CooldownTimerPropIds")!.GetValue(selMeta)!;
+            double selBaseCd = (double)selMeta.GetType().GetProperty("BaseCooldownSeconds")!.GetValue(selMeta)!;
+            if (selTimers.Length != 1 || selTimers[0] != selectorTimer1 || Math.Abs(selBaseCd - 8.0) > 0.01)
+                throw new Exception($"Scenario N2: Spell_Selector -> Spell_Master resolution failed (timers={selTimers.Length}, cd={selBaseCd})");
+
+            // Verify active SLA Feat's own Timer1 (e.g. Healing Pillar 0x70037367 -> 0x1000C7FF) is NEVER clobbered by Spell_Selector / Spell_Choice_Array!
+            const uint healingPillarFeatDid = 0x70037367u;
+            const uint healingPillarTimer1 = 0x1000C7FFu;
+            mock.RegisterWeenie(healingPillarFeatDid, "Healing Pillar", new Dictionary<uint, object>
+            {
+                [0x10001AE6u] = true,
+                [0x10001DCAu] = healingPillarTimer1,
+                [0x10001DCBu] = 6.0,
+                [0x10002CB1u] = selectorParentDid,
+                [0x10002CB2u] = new uint[] { multiChoiceDid }
+            });
+            object pillarMeta = resolveMetaMethod.Invoke(engine, [healingPillarFeatDid])!;
+            uint[] pillarTimers = (uint[])pillarMeta.GetType().GetProperty("CooldownTimerPropIds")!.GetValue(pillarMeta)!;
+            uint pillarResolvedDid = (uint)pillarMeta.GetType().GetProperty("ResolvedActionDid")!.GetValue(pillarMeta)!;
+            if (pillarResolvedDid != healingPillarFeatDid || pillarTimers.Length != 1 || pillarTimers[0] != healingPillarTimer1)
+                throw new Exception($"Scenario N2: Active SLA Feat Timer1 was clobbered by Spell_Selector/Spell_Choice_Array (timers=[{string.Join(", ", pillarTimers.Select(t => $"0x{t:X}"))}])");
+            Console.WriteLine("PASS Scenario N2: Multi-selector Spell_Choice_Array & Spell_Selector cooldown resolution + SLA Timer1 precedence");
+
+            // (N3) Passive Self-Cast UpdateAsync Cooldown Timer Learning Fallback!
+            const uint mysteryHealDid = 0x76009901u;
+            const uint unrelatedTimerProp = 0x1000CC01u;
+            const uint learnedTimerProp = 0x1000DD01u;
+            mock.RegisterWeenie(mysteryHealDid, "Mystery SLA Heal", new Dictionary<uint, object>
+            {
+                [0x10001AE6u] = true // 0 static cooldown timers & 0 BaseCooldownSeconds!
+            });
+
+            engineType.GetProperty("PostCastProbeDelaysMs", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!
+                .SetValue(engine, new int[] { 20, 80 });
+
+            Array nLearnHealArr = Array.CreateInstance(scrollQcEntryType, 2);
+            nLearnHealArr.SetValue(Activator.CreateInstance(scrollQcEntryType, 0, 0, mysteryHealDid, "Mystery SLA Heal", 0.0, true), 0);
+            nLearnHealArr.SetValue(Activator.CreateInstance(scrollQcEntryType, 8, 2, 0u, "Backup Heal N3", 0.0, true), 1);
+            object nLearnSettings = getSettingsMethod.Invoke(engine, null)!;
+            nLearnSettings.GetType().GetProperty("QuickHealPriority")!.SetValue(nLearnSettings, nLearnHealArr);
+            saveSettingsMethod.Invoke(engine, new[] { nLearnSettings });
+
+            mock.SetPartyMembers([nInjured]);
+            mock.ServerTimestamp = 3000.0;
+            mock.Self.DoubleProps.Clear();
+            mock.Self.DoublePropNames.Clear();
+            // Pre-existing active cooldown BEFORE cast: must NOT be falsely learned!
+            mock.Self.DoubleProps[unrelatedTimerProp] = 3060.0;
+            mock.Self.DoublePropNames[unrelatedTimerProp] = "Unrelated_CooldownTimer";
+            mock.SelfUpdateAsyncCount = 0;
+            mock.OnSelfUpdateAsync = () =>
+            {
+                // Simulate server updating the newly triggered cooldown timer when UpdateAsync() runs!
+                mock.Self.DoubleProps[learnedTimerProp] = 3012.0;
+                mock.Self.DoublePropNames[learnedTimerProp] = "MysterySla_CooldownTimer";
+                return Task.CompletedTask;
+            };
+
+            await (Task)tickOnce.Invoke(engine, null)!;
+
+            mock.InvokeActionCalls.Clear();
+            mock.InvokeHotbarCalls.Clear();
+            await mock.InvokeChatCommandAsync("hh", "heal");
+            if (mock.InvokeActionCalls.Count != 1 || mock.InvokeActionCalls[0] != (mysteryHealDid, nInjured.Id))
+                throw new Exception("Scenario N3: Initial Quick-Cast did not dispatch Mystery SLA Heal");
+
+            // Wait for coalesced post-cast UpdateAsync probe to discover learnedTimerProp!
+            string learnedState0 = "";
+            for (int w = 0; w < 40; w++)
+            {
+                await Task.Delay(15);
+                object snap = getReadinessMethod.Invoke(engine, null)!;
+                Array hr = (Array)snap.GetType().GetProperty("HealReadiness")!.GetValue(snap)!;
+                learnedState0 = hr.GetValue(0)!.GetType().GetProperty("State")!.GetValue(hr.GetValue(0))!.ToString()!;
+                if (mock.SelfUpdateAsyncCount >= 1 && learnedState0 == "OnCooldown")
+                    break;
+            }
+            mock.OnSelfUpdateAsync = null;
+            if (mock.SelfUpdateAsyncCount < 1 || learnedState0 != "OnCooldown")
+                throw new Exception($"Scenario N3: Post-cast UpdateAsync probe did not learn cooldown timer (updateAsyncCalls={mock.SelfUpdateAsyncCount}, state={learnedState0})");
+
+            // Next steady-state tick must hydrate learnedTimerProp (and NOT unrelatedTimerProp) via UpdateProperties!
+            mock.SelfUpdatePropertiesCalls.Clear();
+            await (Task)tickOnce.Invoke(engine, null)!;
+            if (mock.SelfUpdatePropertiesCalls.Count != 1
+                || !mock.SelfUpdatePropertiesCalls[0].Contains(learnedTimerProp)
+                || mock.SelfUpdatePropertiesCalls[0].Contains(unrelatedTimerProp))
+            {
+                throw new Exception("Scenario N3: Learned cooldown timer was not selectively hydrated via UpdateProperties on subsequent tick");
+            }
+
+            // Next /hh heal must skip #1 Mystery SLA Heal (enforcing learned timer!) and cast #2 Backup Heal N3 (B8S2)!
+            mock.InvokeActionCalls.Clear();
+            mock.InvokeHotbarCalls.Clear();
+            await mock.InvokeChatCommandAsync("hh", "heal");
+            if (mock.InvokeActionCalls.Count != 0 || mock.InvokeHotbarCalls.Count != 1 || mock.InvokeHotbarCalls[0] != (7u, 1u, nInjured.Id))
+                throw new Exception($"Scenario N3: Learned server cooldown did not skip #1 Mystery SLA Heal to #2 Backup Heal N3 (actions={mock.InvokeActionCalls.Count}, hotbars={mock.InvokeHotbarCalls.Count})");
+
+            // Also verify post-cast learning on an ability that ALREADY has shared GlobalCooldown 0x10001DCF in .dat
+            // while rejecting non-timer IDoubleProperty values (e.g. Stat_SpellPower / unnamed double props)!
+            const uint learnedHotbarTimerProp = 0x1000EE01u;
+            const uint bogusStatDoubleProp = 0x1000FF91u;
+            const uint bogusUnnamedDoubleProp = 0x1000FF92u;
+            const uint gcdOnlyClickyDid = 0x76009955u;
+            mock.RegisterWeenie(gcdOnlyClickyDid, "GCD-Only Clicky Heal", new Dictionary<uint, object>
+            {
+                [0x10001AE6u] = true,
+                [0x10001DC7u] = 0x10001DCFu // Only shared 1s GlobalCooldown in static .dat!
+            });
+            mock.HotbarSlots.RemoveAll(s => s.Bar0 == 7 && s.Slot0 == 0);
+            mock.HotbarSlots.Add(new MockHotbarSlot(Bar0: 7, Slot0: 0, RefDid: gcdOnlyClickyDid, ItemIid: 0UL, ShortcutType: 1));
+            await mock.RaiseHotbarChangeAsync(bar0: 7, slot0: 0);
+
+            Array nManualLearnArr = Array.CreateInstance(scrollQcEntryType, 1);
+            nManualLearnArr.SetValue(Activator.CreateInstance(scrollQcEntryType, 8, 1, 0u, "Manual Mystery Clicky", 0.0, true), 0);
+            object nManualSettings = getSettingsMethod.Invoke(engine, null)!;
+            nManualSettings.GetType().GetProperty("QuickHealPriority")!.SetValue(nManualSettings, nManualLearnArr);
+            saveSettingsMethod.Invoke(engine, new[] { nManualSettings });
+            mock.Self.DoubleProps[0x10001DCFu] = 0.0;
+            mock.Self.DoublePropNames[0x10001DCFu] = "Global_CooldownTimer";
+            await (Task)tickOnce.Invoke(engine, null)!;
+
+            mock.SelfUpdateAsyncCount = 0;
+            mock.OnSelfUpdateAsync = () =>
+            {
+                mock.Self.DoubleProps[0x10001DCFu] = 3001.0;
+                mock.Self.DoubleProps[learnedHotbarTimerProp] = 3015.0;
+                mock.Self.DoublePropNames[learnedHotbarTimerProp] = "ManualClicky_CooldownTimer";
+                mock.Self.DoubleProps[bogusStatDoubleProp] = 3025.0;
+                mock.Self.DoublePropNames[bogusStatDoubleProp] = "Stat_PositiveSpellPower";
+                mock.Self.DoubleProps[bogusUnnamedDoubleProp] = 3030.0;
+                return Task.CompletedTask;
+            };
+            await mock.RaiseHotbarUsageAsync(bar0: 7, slot0: 0, refDid: gcdOnlyClickyDid);
+            string manualLearnedState = "";
+            for (int w = 0; w < 40; w++)
+            {
+                await Task.Delay(15);
+                object snap = getReadinessMethod.Invoke(engine, null)!;
+                Array hr = (Array)snap.GetType().GetProperty("HealReadiness")!.GetValue(snap)!;
+                double remCd = (double)hr.GetValue(0)!.GetType().GetProperty("CooldownRemainingSeconds")!.GetValue(hr.GetValue(0))!;
+                manualLearnedState = hr.GetValue(0)!.GetType().GetProperty("State")!.GetValue(hr.GetValue(0))!.ToString()!;
+                if (mock.SelfUpdateAsyncCount >= 1 && manualLearnedState == "OnCooldown" && remCd > 5.0)
+                    break;
+            }
+            mock.OnSelfUpdateAsync = null;
+            if (mock.SelfUpdateAsyncCount < 1 || manualLearnedState != "OnCooldown")
+                throw new Exception($"Scenario N3: OnHotbarUsage post-cast probe did not learn personal timer alongside 0x10001DCF (calls={mock.SelfUpdateAsyncCount}, state={manualLearnedState})");
+
+            mock.SelfUpdatePropertiesCalls.Clear();
+            await (Task)tickOnce.Invoke(engine, null)!;
+            if (!mock.SelfUpdatePropertiesCalls[0].Contains(learnedHotbarTimerProp)
+                || !mock.SelfUpdatePropertiesCalls[0].Contains(0x10001DCFu)
+                || mock.SelfUpdatePropertiesCalls[0].Contains(bogusStatDoubleProp)
+                || mock.SelfUpdatePropertiesCalls[0].Contains(bogusUnnamedDoubleProp))
+            {
+                throw new Exception("Scenario N3: Post-cast probe failed to union personal timer with 0x10001DCF or leaked bogus non-timer IDoubleProperty");
+            }
+            Console.WriteLine("PASS Scenario N3: Passive post-cast UpdateAsync cooldown timer learning (Quick-Cast & OnHotbarUsage + 0x10001DCF union), non-timer double rejection, & UpdateProperties enforcement");
+
             // Scenario J: Logout reloads shared healers-helper.json (preventing character-profile contamination),
             //             then re-login + immediate debounced save flush on Dispose()!
             await mock.InvokeChatCommandAsync("hh", "hp 73");
@@ -1920,9 +2448,22 @@ internal static class Program
         public byte LandblockY { get; set; } = 10;
         public Vector3? Position { get; set; }
         public Dictionary<uint, double> DoubleProps { get; } = new();
+        public Dictionary<uint, string> DoublePropNames { get; } = new();
         public Dictionary<uint, float> FloatProps { get; } = new();
         public Dictionary<uint, int> IntProps { get; } = new();
         public List<uint> InstanceGrantedFeatDids { get; } = new();
+    }
+
+    private sealed class MockItemEntity
+    {
+        public ulong Id { get; init; }
+        public uint? WeenieId { get; init; }
+        public string WeenieName { get; init; } = "";
+        public string Name { get; init; } = "";
+        public bool IsDeleted { get; set; }
+        public Dictionary<uint, object> WeenieProps { get; init; } = new();
+        public Dictionary<uint, int> InstanceIntProps { get; init; } = new();
+        public List<uint[]> UpdatePropertiesCalls { get; } = new();
     }
 
     private sealed class Dh5MockHarness
@@ -1959,11 +2500,14 @@ internal static class Program
         public List<(uint Bar0, uint Slot0, uint ShortcutType, uint RefDid, ushort MmOn, ushort MmOff)> SetHotbarShortcutCalls { get; } = new();
         public List<(uint Did, ulong TargetId)> InvokeActionCalls { get; } = new();
         public List<uint[]> SelfUpdatePropertiesCalls { get; } = new();
+        public int SelfUpdateAsyncCount;
+        public Func<Task>? OnSelfUpdateAsync;
         public List<string> PrintedChatLines { get; } = new();
         public Dictionary<string, Delegate> ChatCommandHandlers { get; } = new(StringComparer.OrdinalIgnoreCase);
         public List<Func<ulong, bool, Task>> PartyConnectionHandlers { get; } = new();
         public List<Delegate> KeyDownHandlers { get; } = new();
         public List<Delegate> HotbarUsageHandlers { get; } = new();
+        public List<Delegate> HotbarChangeHandlers { get; } = new();
         public List<MockHotbarSlot> HotbarSlots { get; } = new();
         public List<uint> PreparedSpellDids { get; } = new();
         public List<uint> KnownSpellDids { get; } = new();
@@ -1979,6 +2523,7 @@ internal static class Program
 
         private readonly object _partyProxy;
         private readonly Dictionary<ulong, MockActor> _actorsById = new();
+        private readonly Dictionary<ulong, MockItemEntity> _itemsById = new();
         private readonly Dictionary<ulong, object> _entityProxies = new();
         private readonly MethodInfo _delayedEntityFetchMethod;
         private object _partyMembersList;
@@ -2033,6 +2578,13 @@ internal static class Program
                             HotbarUsageHandlers.Add(del);
                         return null;
                     });
+                if (m.Name == "get_OnHotbarChange")
+                    return CreateProxy(m.ReturnType, (rm, rargs) =>
+                    {
+                        if (rm.Name == "AddHandler" && rargs is { Length: 1 } && rargs[0] is Delegate del)
+                            HotbarChangeHandlers.Add(del);
+                        return null;
+                    });
                 if (m.Name == "get_OnChatCommand")
                     return CreateProxy(m.ReturnType, (rm, rargs) =>
                     {
@@ -2074,11 +2626,17 @@ internal static class Program
                         return _partyMembersList;
                     case "GetEntityAsync":
                         ulong eid = (ulong)args![0]!;
-                        object? found = _actorsById.TryGetValue(eid, out MockActor? actor)
-                            && actor.InEntityBubble
-                            && _entityProxies.TryGetValue(eid, out object? proxy)
-                            ? proxy
-                            : null;
+                        object? found = null;
+                        if (_actorsById.TryGetValue(eid, out MockActor? actor))
+                        {
+                            found = actor.InEntityBubble && _entityProxies.TryGetValue(eid, out object? proxy)
+                                ? proxy
+                                : null;
+                        }
+                        else if (_itemsById.ContainsKey(eid) && _entityProxies.TryGetValue(eid, out object? itemProxy))
+                        {
+                            found = itemProxy;
+                        }
                         return WaveDelayMs > 0
                             ? _delayedEntityFetchMethod.Invoke(this, new[] { (object)WaveDelayMs, found })!
                             : FromResultTyped(sdk.GetType("VoK.Sdk.IEntity")!, found);
@@ -2154,11 +2712,25 @@ internal static class Program
             _weenies[did] = (name, props, rawUInt32Only);
         }
 
+        public void RegisterItemEntity(MockItemEntity item)
+        {
+            _itemsById[item.Id] = item;
+            _entityProxies[item.Id] = CreateItemEntityProxy(item);
+        }
+
         public async Task RaiseHotbarUsageAsync(uint bar0, uint slot0, uint refDid, ulong itemIid = 0, uint shortcutType = 1)
         {
             object slotProxy = CreateHotbarSlotProxy(new MockHotbarSlot(bar0, slot0, refDid, itemIid, shortcutType));
             foreach (var h in HotbarUsageHandlers)
                 await (Task)h.DynamicInvoke(slotProxy)!;
+        }
+
+        public async Task RaiseHotbarChangeAsync(uint bar0, uint slot0)
+        {
+            Type hcType = Sdk.GetType("VoK.Sdk.Ddo.HotbarChangeArgs")!;
+            object args = Activator.CreateInstance(hcType, new object[] { bar0, slot0 })!;
+            foreach (var h in HotbarChangeHandlers)
+                await (Task)h.DynamicInvoke(args)!;
         }
 
         private object CreateHotbarSlotProxy(MockHotbarSlot slot) =>
@@ -2223,16 +2795,47 @@ internal static class Program
         {
             if (!_weenies.TryGetValue(did, out var entry))
                 return null;
+            return BuildPropertyCollectionProxy(entry.Name, entry.Props, entry.RawUInt32Only);
+        }
 
+        private object BuildPropertyCollectionProxy(string name, Dictionary<uint, object> props, bool rawUInt32Only = false)
+        {
             Type propCollType = Sdk.GetType("VoK.Sdk.Properties.IPropertyCollection")!;
             Type u32PropType = Sdk.GetType("VoK.Sdk.Properties.IUInt32Property")!;
             Type i32PropType = Sdk.GetType("VoK.Sdk.Properties.IInt32Property")!;
             Type dblPropType = Sdk.GetType("VoK.Sdk.Properties.IDoubleProperty")!;
             Type sipPropType = Sdk.GetType("VoK.Sdk.Properties.IStringInfoProperty")!;
+            Type arrPropType = Sdk.GetType("VoK.Sdk.Properties.IArrayProperty")!;
             Type iPropType = Sdk.GetType("VoK.Sdk.Properties.IProperty")!;
+
+            object MakeArrayProp(uint pid, uint[] dids)
+            {
+                var listType = typeof(List<>).MakeGenericType(iPropType);
+                var list = Activator.CreateInstance(listType)!;
+                var add = listType.GetMethod("Add")!;
+                foreach (uint itemDid in dids)
+                {
+                    uint captured = itemDid;
+                    object elem = CreateProxy(i32PropType, (pm, _) => pm.Name switch
+                    {
+                        "get_PropertyId" => 0x10002CB0u,
+                        "get_Int32Value" => (int?)unchecked((int)captured),
+                        "get_Value" => unchecked((int)captured),
+                        _ => DefaultFor(pm.ReturnType)
+                    });
+                    add.Invoke(list, new[] { elem });
+                }
+                return CreateProxy(arrPropType, (am, _) => am.Name switch
+                {
+                    "get_PropertyId" => pid,
+                    "get_Properties" => list,
+                    _ => DefaultFor(am.ReturnType)
+                });
+            }
 
             object? MakeProp(uint pid, object val) => val switch
             {
+                uint[] arr => MakeArrayProp(pid, arr),
                 uint uv => CreateProxy(u32PropType, (pm, _) => pm.Name switch
                 {
                     "get_PropertyId" => pid,
@@ -2277,23 +2880,83 @@ internal static class Program
 
             return CreateProxy(propCollType, (cm, cargs) =>
             {
-                if (cm.Name == "get_Name") return entry.Name;
+                if (cm.Name == "get_Name") return name;
                 if (cargs is { Length: 1 } && cargs[0] is uint pid)
                 {
-                    bool found = entry.Props.TryGetValue(pid, out object? val);
+                    bool found = props.TryGetValue(pid, out object? val);
                     return cm.Name switch
                     {
-                        "GetPropertyIdProperty" => !entry.RawUInt32Only && found && val is uint uv ? MakeProp(pid, uv) : null,
-                        "GetUInt32PropertyValue" => !entry.RawUInt32Only && found && val is uint uv ? (uint?)uv : null,
+                        "GetPropertyIdProperty" => !rawUInt32Only && found && val is uint uv ? MakeProp(pid, uv) : null,
+                        "GetUInt32PropertyValue" => !rawUInt32Only && found && val is uint uv ? (uint?)uv : null,
                         "GetInt32PropertyValue" => found && val is int iv ? (int?)iv : null,
                         "GetDoublePropertyValue" => found && val is double dv ? (double?)dv : null,
                         "GetStringInfoProperty" => found && val is string sv ? MakeProp(pid, sv) : null,
+                        "GetArrayProperty" => found && val is uint[] arr ? MakeArrayProp(pid, arr) : null,
                         "GetProperty" => found && val is not null ? MakeProp(pid, val) : null,
                         _ => DefaultFor(cm.ReturnType)
                     };
                 }
                 return DefaultFor(cm.ReturnType);
             });
+        }
+
+        private object CreateItemEntityProxy(MockItemEntity item)
+        {
+            Type propCollType = Sdk.GetType("VoK.Sdk.Properties.IPropertyCollection")!;
+            Type i32PropType = Sdk.GetType("VoK.Sdk.Properties.IInt32Property")!;
+            object weeniePropsProxy = BuildPropertyCollectionProxy("", item.WeenieProps);
+
+            object? LookupInstProp(uint pid)
+            {
+                if (item.InstanceIntProps.TryGetValue(pid, out int iv))
+                {
+                    return CreateProxy(i32PropType, (pm, _) => pm.Name switch
+                    {
+                        "get_PropertyId" => pid,
+                        "get_Int32Value" => (int?)iv,
+                        "get_Value" => iv,
+                        _ => DefaultFor(pm.ReturnType)
+                    });
+                }
+                return null;
+            }
+
+            object instPropsProxy = CreateProxy(propCollType, (cm, cargs) =>
+            {
+                if (cargs is { Length: 1 } && cargs[0] is uint pid)
+                {
+                    return cm.Name switch
+                    {
+                        "GetProperty" => LookupInstProp(pid),
+                        "GetInt32PropertyValue" => item.InstanceIntProps.TryGetValue(pid, out int iv) ? (int?)iv : null,
+                        _ => DefaultFor(cm.ReturnType)
+                    };
+                }
+                return DefaultFor(cm.ReturnType);
+            });
+
+            MethodInfo weenieGetProp = propCollType.GetMethods()
+                .First(mi => mi.Name == "GetProperty" && !mi.IsGenericMethod && mi.GetParameters().Length == 1);
+            return CreateProxy(Sdk.GetType("VoK.Sdk.IEntity")!, (m, args) => m.Name switch
+            {
+                "get_InstanceId" => item.Id,
+                "get_WeenieId" => item.WeenieId,
+                "get_WeenieName" => item.WeenieName,
+                "get_Name" => item.Name,
+                "get_IsDeleted" => item.IsDeleted,
+                "get_WeeniePropertyCollection" => weeniePropsProxy,
+                "get_InstanceProperties" => instPropsProxy,
+                "GetProperty" when args is { Length: 1 } => LookupInstProp((uint)args[0]!) ?? weenieGetProp.Invoke(weeniePropsProxy, args),
+                "UpdateProperties" => HandleItemUpdateProperties(item, args),
+                _ => DefaultFor(m.ReturnType)
+            });
+        }
+
+        private static Task HandleItemUpdateProperties(MockItemEntity item, object?[]? args)
+        {
+            if (args is { Length: 1 } && args[0] is IEnumerable<uint> ids)
+                item.UpdatePropertiesCalls.Add(ids.ToArray());
+            return Task.CompletedTask;
         }
 
         private object BuildCharacterBuildProxy()
@@ -2466,9 +3129,9 @@ internal static class Program
         public async Task RaiseSdkKeyDownAsync(int vk, bool ctrl, bool shift, bool alt)
         {
             Type hkType = Sdk.GetType("VoK.Sdk.Events.HotKeyEventArgs")!;
-            MethodInfo fromKeys = hkType.GetMethods(BindingFlags.Static | BindingFlags.Public)
-                .First(mi => mi.Name == "FromKeys" && mi.GetParameters().Length == 6);
-            object args = fromKeys.Invoke(null, new object[] { vk, ctrl, shift, alt, false, true })!;
+            ConstructorInfo ctor = hkType.GetConstructors(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+                .First(ci => ci.GetParameters().Length == 8);
+            object args = ctor.Invoke(new object[] { vk, 0u, ctrl, shift, alt, false, false, true });
             foreach (var h in KeyDownHandlers)
             {
                 await (Task)h.DynamicInvoke(args)!;
@@ -2583,9 +3246,11 @@ internal static class Program
             {
                 if (actor.DoubleProps.TryGetValue(id, out double dv))
                 {
+                    string? pName = actor.DoublePropNames.TryGetValue(id, out string? dn) ? dn : null;
                     return CreateProxy(doublePropType, (pm, _) => pm.Name switch
                     {
                         "get_PropertyId" => id,
+                        "get_PropertyName" => pName,
                         "get_DoubleValue" => (double?)dv,
                         "get_Value" => dv,
                         _ => DefaultFor(pm.ReturnType)
@@ -2641,6 +3306,11 @@ internal static class Program
                     if (MakeFloatProp(NegativeDamageVulnerabilityPropertyId, actor.NegativeHealingMultiplier) is { } neg) add.Invoke(list, new[] { neg });
                     if (MakeFloatProp(RepairDamageVulnerabilityPropertyId, actor.RepairHealingMultiplier) is { } rep) add.Invoke(list, new[] { rep });
                     if (MakeResurrectWardedProp() is { } rw) add.Invoke(list, new[] { rw });
+                    foreach (var dkv in actor.DoubleProps)
+                    {
+                        if (LookupProperty(dkv.Key) is { } dpObj)
+                            add.Invoke(list, new[] { dpObj });
+                    }
                     if (actor.InstanceGrantedFeatDids.Count > 0)
                     {
                         Type arrPropType = Sdk.GetType("VoK.Sdk.Properties.IArrayProperty")!;
@@ -2686,8 +3356,20 @@ internal static class Program
                 "get_InstanceProperties" => propColl,
                 "GetProperty" when args is { Length: 1 } => LookupProperty((uint)args[0]!),
                 "UpdateProperties" => HandleUpdateProperties(actor.Id, args),
+                "UpdateAsync" => HandleUpdateAsync(actor.Id),
                 _ => DefaultFor(m.ReturnType)
             });
+        }
+
+        private Task HandleUpdateAsync(ulong actorId)
+        {
+            if (actorId == ActiveSelf.Id)
+            {
+                Interlocked.Increment(ref SelfUpdateAsyncCount);
+                if (OnSelfUpdateAsync is { } cb)
+                    return cb();
+            }
+            return Task.CompletedTask;
         }
 
         private async Task HandleUpdateProperties(ulong actorId, object?[]? args)
