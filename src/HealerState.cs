@@ -61,7 +61,8 @@ internal sealed class HealerState
         string statusLine = "",
         string targetingStatus = "",
         bool inTown = false,
-        Func<WatchedMemberSnapshot, bool>? isMuted = null)
+        Func<WatchedMemberSnapshot, bool>? isMuted = null,
+        Func<WatchedMemberSnapshot, bool>? isHealCompatible = null)
     {
         members ??= Array.Empty<WatchedMemberSnapshot>();
         int peopleSaved = Math.Max(0, settings.PeopleSaved);
@@ -142,12 +143,13 @@ internal sealed class HealerState
                 continue;
             }
 
+            bool isActionable = IsActionable(member, isHealCompatible);
             bool isDown = member.IsDeadOrDown || member.IsTrulyDead || (member.MaxHitPoints > 0 && member.HitPoints <= 0);
             if (isDown)
             {
                 _lowHpActive.Remove(member.Id);
                 _lowHpFirstAt.Remove(member.Id);
-                if (!member.IsActionableTarget)
+                if (!isActionable)
                     continue;
 
                 if (!_deadTracks.TryGetValue(member.Id, out var dead))
@@ -183,7 +185,7 @@ internal sealed class HealerState
             // Player is alive with HP > 0 (or no max HP available yet): clear dead suppression.
             _deadTracks.Remove(member.Id);
 
-            if (!member.IsActionableTarget || member.MaxHitPoints <= 0)
+            if (!isActionable || member.MaxHitPoints <= 0)
             {
                 _lowHpActive.Remove(member.Id);
                 _lowHpFirstAt.Remove(member.Id);
@@ -371,7 +373,8 @@ internal sealed class HealerState
     internal static WatchedMemberSnapshot[] SortForTriage(
         WatchedMemberSnapshot[] members,
         Settings settings,
-        Func<WatchedMemberSnapshot, bool>? isMuted = null)
+        Func<WatchedMemberSnapshot, bool>? isMuted = null,
+        Func<WatchedMemberSnapshot, bool>? isHealCompatible = null)
     {
         if (members is null || members.Length == 0)
             return Array.Empty<WatchedMemberSnapshot>();
@@ -383,7 +386,7 @@ internal sealed class HealerState
         {
             bool muted = isMuted is not null && isMuted(m);
             if (!m.Connected || muted) return 5;
-            if (!m.IsActionableTarget) return 4;
+            if (!IsActionable(m, isHealCompatible)) return 4;
             if (m.IsTrulyDead) return 3;
             if (m.IsIncapacitated) return 0;
             if (m.MaxHitPoints > 0 && m.EffectivePercent(useTempHp) <= threshold) return 1;
@@ -397,6 +400,16 @@ internal sealed class HealerState
             .ThenBy(m => m.PartySlotIndex)
             .ThenBy(m => m.Id)
             .ToArray();
+    }
+
+    private static bool IsActionable(WatchedMemberSnapshot m, Func<WatchedMemberSnapshot, bool>? isHealCompatible)
+    {
+        if (isHealCompatible is null)
+            return m.IsActionableTarget;
+
+        return m.Connected
+            && !m.IsOutOfRange
+            && (m.IsTrulyDead ? (!m.IsRaiseWarded && !m.IsRaiseLockedOut) : isHealCompatible(m));
     }
 
     private static bool IsHigherPriority(

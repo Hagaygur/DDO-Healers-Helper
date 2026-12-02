@@ -105,7 +105,7 @@ internal sealed class HealerControlForm : Form
     };
     private readonly ComboBox _modeCombo = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 115, BackColor = Color.FromArgb(26, 29, 36), ForeColor = Color.FromArgb(236, 238, 242), FlatStyle = FlatStyle.Flat };
     private readonly ComboBox _playerCombo = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 175, BackColor = Color.FromArgb(26, 29, 36), ForeColor = Color.FromArgb(236, 238, 242), FlatStyle = FlatStyle.Flat };
-    private readonly ListBox _membersList = new() { Dock = DockStyle.Top, Height = 96, IntegralHeight = false, BackColor = Color.FromArgb(20, 23, 30), ForeColor = Color.FromArgb(236, 238, 242), BorderStyle = BorderStyle.FixedSingle };
+    private readonly ListBox _membersList = new() { Dock = DockStyle.Top, Height = 96, IntegralHeight = false, HorizontalScrollbar = true, BackColor = Color.FromArgb(20, 23, 30), ForeColor = Color.FromArgb(236, 238, 242), BorderStyle = BorderStyle.FixedSingle };
     private readonly System.Windows.Forms.Timer _refresh = new() { Interval = 250 };
 
     private readonly Button _toggleBtn;
@@ -331,14 +331,19 @@ internal sealed class HealerControlForm : Form
 
         Controls.Add(layout);
 
-        Resize += (_, _) =>
+        void UpdateWrappedLabelBounds()
         {
-            int maxNoteWidth = Math.Max(340, ClientSize.Width - 32);
-            if (_compatibilityNoteLabel.MaximumSize.Width != maxNoteWidth)
-            {
-                _compatibilityNoteLabel.MaximumSize = new Size(maxNoteWidth, 0);
-            }
-        };
+            int maxLabelWidth = Math.Max(320, ClientSize.Width - 32);
+            Size maxSz = new(maxLabelWidth, 0);
+            if (_gamificationLabel.MaximumSize != maxSz) _gamificationLabel.MaximumSize = maxSz;
+            if (_statusLabel.MaximumSize != maxSz) _statusLabel.MaximumSize = maxSz;
+            if (_targetingLabel.MaximumSize != maxSz) _targetingLabel.MaximumSize = maxSz;
+            if (_compatibilityNoteLabel.MaximumSize != maxSz) _compatibilityNoteLabel.MaximumSize = maxSz;
+        }
+
+        _membersList.Height = Math.Max(96, (Font.Height * 6) + 8);
+        UpdateWrappedLabelBounds();
+        Resize += (_, _) => UpdateWrappedLabelBounds();
 
         ApplyTooltips(new Settings(), -1, false);
 
@@ -660,11 +665,15 @@ internal sealed class HealerControlForm : Form
             {
                 _playerCombo.BeginUpdate();
                 _playerCombo.Items.Clear();
+                int dropW = _playerCombo.Width;
                 foreach (var c in choices)
                 {
                     _playerCombo.Items.Add(c);
+                    int itemW = TextRenderer.MeasureText(c.ToString(), _playerCombo.Font).Width + 24;
+                    if (itemW > dropW) dropW = itemW;
                 }
 
+                _playerCombo.DropDownWidth = Math.Min(Math.Max(_playerCombo.Width, dropW), 420);
                 _playerCombo.EndUpdate();
                 _lastPlayerSignature = playerSig;
             }

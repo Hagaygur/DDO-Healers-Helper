@@ -19,6 +19,7 @@ internal sealed class Settings
     public const double DefaultMaxCastRangeMeters = 30.0;
     public const double MaxCastRangeLimitMeters = 150.0;
     public const int MaxQuickCastPriorityEntries = 16;
+    public const int CurrentRaidHudDefaultSchemaVersion = 1;
 
     public static readonly HotkeyBinding DefaultTogglePluginHotkey = new(0x4B, true, true, false);
     public static readonly HotkeyBinding DefaultFocusTargetHotkey = new(0x48, true, true, false);
@@ -61,7 +62,8 @@ internal sealed class Settings
     public UiTheme Theme { get; set; } = UiTheme.EberronGold;
 
     // DH 5 Beta Triage Raid HUD & Targetless Quick-Cast (ignored cleanly in DH 4)
-    public bool RaidHudEnabled { get; set; } = false;
+    public bool RaidHudEnabled { get; set; } = true;
+    public int RaidHudDefaultSchemaVersion { get; set; } = 0;
     public double RaidHudX { get; set; } = 0.02;
     public double RaidHudY { get; set; } = 0.25;
     public int QuickHealHotbar { get; set; } = 0;
@@ -146,6 +148,7 @@ internal sealed class Settings
             StatusHudY = StatusHudY,
             Theme = Theme,
             RaidHudEnabled = RaidHudEnabled,
+            RaidHudDefaultSchemaVersion = RaidHudDefaultSchemaVersion,
             RaidHudX = RaidHudX,
             RaidHudY = RaidHudY,
             QuickHealHotbar = QuickHealHotbar,
@@ -245,6 +248,7 @@ internal sealed class Settings
         StatusFontSizePixels = Math.Clamp(StatusFontSizePixels, 9, 48);
         StatusHudX = double.IsFinite(StatusHudX) ? Math.Clamp(StatusHudX, 0.0, 1.0) : 0.50;
         StatusHudY = double.IsFinite(StatusHudY) ? Math.Clamp(StatusHudY, 0.0, 1.0) : 0.76;
+        RaidHudDefaultSchemaVersion = Math.Max(0, RaidHudDefaultSchemaVersion);
         RaidHudX = double.IsFinite(RaidHudX) ? Math.Clamp(RaidHudX, 0.0, 1.0) : 0.02;
         RaidHudY = double.IsFinite(RaidHudY) ? Math.Clamp(RaidHudY, 0.0, 1.0) : 0.25;
         QuickHealHotbar = Math.Clamp(QuickHealHotbar, 0, 20);
@@ -497,7 +501,7 @@ internal sealed class SettingsStore
     {
         if (!File.Exists(ConfigPath))
         {
-            var defaults = new Settings();
+            var defaults = CreateFreshDefaults();
             Save(defaults);
             return defaults;
         }
@@ -527,6 +531,8 @@ internal sealed class SettingsStore
         }
 
         Settings seeded = shared.Copy();
+        if (seeded.RaidHudDefaultSchemaVersion < Settings.CurrentRaidHudDefaultSchemaVersion)
+            seeded.RaidHudDefaultSchemaVersion = Settings.CurrentRaidHudDefaultSchemaVersion;
         seeded.Validate();
         SaveToPath(charPath, seeded);
         return seeded;
@@ -549,9 +555,21 @@ internal sealed class SettingsStore
         }
         else
         {
-            var shared = new Settings { Theme = settings.Theme };
+            var shared = CreateFreshDefaults();
+            shared.Theme = settings.Theme;
             SaveToPath(ConfigPath, shared);
         }
+    }
+
+    private static Settings CreateFreshDefaults()
+    {
+        var fresh = new Settings
+        {
+            RaidHudEnabled = true,
+            RaidHudDefaultSchemaVersion = Settings.CurrentRaidHudDefaultSchemaVersion
+        };
+        fresh.Validate();
+        return fresh;
     }
 
     private Settings LoadExistingOrRecover(string targetPath)
@@ -562,7 +580,19 @@ internal sealed class SettingsStore
             var settings = JsonSerializer.Deserialize<Settings>(raw, Json);
             if (settings is not null)
             {
+                bool migrated = false;
+                if (settings.RaidHudDefaultSchemaVersion < Settings.CurrentRaidHudDefaultSchemaVersion)
+                {
+                    settings.RaidHudEnabled = true;
+                    settings.RaidHudDefaultSchemaVersion = Settings.CurrentRaidHudDefaultSchemaVersion;
+                    migrated = true;
+                }
                 settings.Validate();
+                if (migrated)
+                {
+                    try { SaveToPath(targetPath, settings); }
+                    catch { /* Best-effort persist one-time Raid HUD default migration. */ }
+                }
                 return settings;
             }
         }
@@ -574,13 +604,13 @@ internal sealed class SettingsStore
         string backupPath = BackupCorruptFile(targetPath);
         _onWarning?.Invoke(
             $"Corrupt settings file '{Path.GetFileName(targetPath)}' backed up to '{Path.GetFileName(backupPath)}'; loaded defaults.");
-        var fresh = new Settings();
-        fresh.Validate();
-        return fresh;
+        return CreateFreshDefaults();
     }
 
     private static void SaveToPath(string targetPath, Settings settings)
     {
+        if (settings.RaidHudDefaultSchemaVersion < Settings.CurrentRaidHudDefaultSchemaVersion)
+            settings.RaidHudDefaultSchemaVersion = Settings.CurrentRaidHudDefaultSchemaVersion;
         settings.Validate();
         string? parent = Path.GetDirectoryName(targetPath);
         if (!string.IsNullOrEmpty(parent))

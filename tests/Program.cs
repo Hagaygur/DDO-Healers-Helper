@@ -41,6 +41,8 @@ internal static class Program
         TestRaiseLockoutTracker();
         TestV160SettingsAndHardenedPerCharacterSettingsStore();
         TestQuickCastPriorityRotationAndCooldownTracker();
+        TestDynamicTextFitterAndSmoothWidth();
+        TestRaidHudSchemaMigrationMetamagicsAndHealChannels();
 
         Console.WriteLine($"{_count} checks passed.");
         if (_count < 35) throw new Exception($"Expected >= 35 assertions, ran {_count}");
@@ -1350,13 +1352,14 @@ internal static class Program
             var store = new SettingsStore(dir);
             var s = store.Load();
             Assert(s.Theme == UiTheme.EberronGold && !s.IncludeTempHpInThreshold && s.ShowBannerHpBar
-                   && !s.RaidHudEnabled && s.QuickHealHotbar == 0 && s.QuickRaiseHotbar == 0,
-                "Stage 2 settings ship with safe backwards-compatible defaults");
+                   && s.RaidHudEnabled && s.RaidHudDefaultSchemaVersion == Settings.CurrentRaidHudDefaultSchemaVersion
+                   && s.QuickHealHotbar == 0 && s.QuickRaiseHotbar == 0,
+                "Stage 2+ settings ship with Raid HUD enabled by default (schema v1) and safe Quick-Cast defaults");
 
             s.Theme = UiTheme.FeywildTwilight;
             s.IncludeTempHpInThreshold = true;
             s.ShowBannerHpBar = false;
-            s.RaidHudEnabled = true;
+            s.RaidHudEnabled = false;
             s.RaidHudX = 0.08;
             s.RaidHudY = 0.33;
             s.QuickHealHotbar = 3;
@@ -1368,11 +1371,12 @@ internal static class Program
 
             var reloaded = store.Load();
             Assert(reloaded.Theme == UiTheme.FeywildTwilight && reloaded.IncludeTempHpInThreshold && !reloaded.ShowBannerHpBar
-                   && reloaded.RaidHudEnabled && Math.Abs(reloaded.RaidHudX - 0.08) < 0.001 && Math.Abs(reloaded.RaidHudY - 0.33) < 0.001
+                   && !reloaded.RaidHudEnabled && reloaded.RaidHudDefaultSchemaVersion == Settings.CurrentRaidHudDefaultSchemaVersion
+                   && Math.Abs(reloaded.RaidHudX - 0.08) < 0.001 && Math.Abs(reloaded.RaidHudY - 0.33) < 0.001
                    && reloaded.QuickHealHotbar == 3 && reloaded.QuickHealSlot == 5
                    && reloaded.QuickRaiseHotbar == 4 && reloaded.QuickRaiseSlot == 9
                    && reloaded.QuickCastCriticalHotkey == new HotkeyBinding(0x51, true, true, false),
-                "JSON round-trip preserves Theme, TempHP/HP-bar toggles, Raid HUD, and Quick-Cast settings");
+                "JSON round-trip preserves Theme, TempHP/HP-bar toggles, explicit Raid HUD close, and Quick-Cast settings");
         }
         finally
         {
@@ -2097,5 +2101,253 @@ internal static class Program
         tracker.Reset();
         Assert(tracker.Evaluate(entry2, meta2, currentSelfSp: 100, now: 35.0).IsReady,
             "Reset clears server timers, local cooldowns, and charge history");
+    }
+
+    private static void TestDynamicTextFitterAndSmoothWidth()
+    {
+        // Proportional mock font metric where '1' is narrow (0.35em), '8' is wide (0.62em), letters 0.60em.
+        static (float Width, float Height) ProportionalMeasure(string s, float px)
+        {
+            if (string.IsNullOrEmpty(s)) return (0f, px);
+            float w = 0f;
+            foreach (char c in s)
+            {
+                w += c switch
+                {
+                    '1' => px * 0.35f,
+                    '8' => px * 0.62f,
+                    >= '0' and <= '9' => px * 0.55f,
+                    ' ' => px * 0.28f,
+                    '\u2026' => px * 0.70f,
+                    _ => px * 0.60f
+                };
+            }
+            return (w, px * 1.15f);
+        }
+
+        // 1. CanonicalizeDigits: equal-digit-count strings produce identical canonical template -> 0.000 px jitter.
+        Assert(DynamicTextFitter.CanonicalizeDigits("98% +1250") == "88% +8888",
+            "CanonicalizeDigits replaces all ASCII digits 0..9 with 8");
+        Assert(DynamicTextFitter.CanonicalizeDigits("11% +1111") == DynamicTextFitter.CanonicalizeDigits("98% +9876"),
+            "CanonicalizeDigits normalizes varying HP/THP digits to identical template");
+        Assert(DynamicTextFitter.CanonicalizeDigits("19.4s") == DynamicTextFitter.CanonicalizeDigits("11.1s"),
+            "CanonicalizeDigits normalizes countdown digits to identical template");
+        Assert(DynamicTextFitter.CanonicalizeDigits("") == "" && DynamicTextFitter.CanonicalizeDigits(null) == "",
+            "CanonicalizeDigits handles null and empty safely");
+
+        var fitter = new DynamicTextFitter();
+        var fitHigh = fitter.Fit("row.hp", "98% +1250", 16f, availWidth: 66f, availHeight: 24f, ProportionalMeasure);
+        var fitLow = fitter.Fit("row.hp", "11% +1111", 16f, availWidth: 66f, availHeight: 24f, ProportionalMeasure);
+        Assert(fitHigh.Scale == fitLow.Scale && Math.Abs(fitHigh.FontSize - fitLow.FontSize) < 0.0001f && fitHigh.Scale < 1.0f,
+            "DynamicTextFitter produces 0.000 px scale/font jitter across proportional digit changes");
+        Assert(fitHigh.MeasuredWidth <= 66.5f && fitLow.MeasuredWidth <= 66.5f && !fitHigh.Truncated,
+            "DynamicTextFitter keeps fitted text strictly inside available width");
+
+        // 2. Quantized 0.025 downward steps, immediate shrink on overflow, and 0.05 upward hysteresis deadband.
+        var hyst = new DynamicTextFitter();
+        float sFull = hyst.ComputeScale("slot.a", canonicalWidth: 100f, canonicalHeight: 16f, availWidth: 120f, availHeight: 24f);
+        Assert(Math.Abs(sFull - 1.0f) < 0.0001f, "ComputeScale returns 1.0 when text fits comfortably");
+
+        // Shrink immediately to 0.75 (raw 76/100 = 0.76 -> floor(0.76*40)/40 = 30/40 = 0.75).
+        float sShrunk = hyst.ComputeScale("slot.a", canonicalWidth: 100f, canonicalHeight: 16f, availWidth: 76f, availHeight: 24f);
+        Assert(Math.Abs(sShrunk - 0.75f) < 0.0001f, "ComputeScale shrinks immediately and quantizes downward in 0.025 steps");
+
+        // Borderline improvement to 0.775 (+0.025 < +0.05 deadband) must HOLD at 0.75 (zero shimmer!).
+        float sHold = hyst.ComputeScale("slot.a", canonicalWidth: 100f, canonicalHeight: 16f, availWidth: 78f, availHeight: 24f);
+        Assert(Math.Abs(sHold - 0.75f) < 0.0001f, "ComputeScale holds cached scale inside +0.05 upward hysteresis deadband");
+
+        // Improvement to 0.80 (+0.05 meets deadband) grows cleanly to 0.80!
+        float sGrow = hyst.ComputeScale("slot.a", canonicalWidth: 100f, canonicalHeight: 16f, availWidth: 80f, availHeight: 24f);
+        Assert(Math.Abs(sGrow - 0.80f) < 0.0001f, "ComputeScale grows once quantized scale clears +0.05 deadband");
+
+        // Tighter shrink from 0.80 -> 0.775 happens immediately (zero-frame overflow!).
+        float sShrinkAgain = hyst.ComputeScale("slot.a", canonicalWidth: 100f, canonicalHeight: 16f, availWidth: 78f, availHeight: 24f);
+        Assert(Math.Abs(sShrinkAgain - 0.775f) < 0.0001f, "ComputeScale shrinks immediately even by a single 0.025 step");
+
+        // 3. Ellipsis truncation when still overflowing at minScale (0.58f).
+        var longFit = fitter.Fit(
+            "triage.long",
+            "[RAISING] ArchmageOfTheSilverFlameOfThrane",
+            14f,
+            availWidth: 110f,
+            availHeight: 24f,
+            ProportionalMeasure);
+        Assert(Math.Abs(longFit.Scale - DynamicTextFitter.DefaultMinScale) < 0.0001f
+               && longFit.Truncated
+               && longFit.Text.EndsWith("\u2026", StringComparison.Ordinal)
+               && longFit.MeasuredWidth <= 110.5f,
+            "DynamicTextFitter clamps at minScale (0.58) and truncates cleanly with ellipsis within availWidth");
+
+        // 4. Bounded cache size (<= 128 scale entries, <= 64 width entries).
+        var bounded = new DynamicTextFitter();
+        for (int i = 0; i < 200; i++)
+        {
+            _ = bounded.ComputeScale($"k{i}", 150f, 16f, 100f, 24f);
+            _ = bounded.SmoothWidth($"w{i}", 200f + i, nowSeconds: i * 0.1);
+        }
+        Assert(bounded.CachedScaleCount <= DynamicTextFitter.MaxScaleCacheEntries
+               && bounded.CachedWidthCount <= DynamicTextFitter.MaxWidthCacheEntries,
+            "DynamicTextFitter enforces bounded scale (<=128) and width (<=64) caches");
+
+        // 5. SmoothWidth ratchet stability: immediate expand, <16px deadband, 1.2s shrink hold, forceReset.
+        var rw = new DynamicTextFitter();
+        Assert(Math.Abs(rw.SmoothWidth("banner", 400f, 10.0) - 400f) < 0.01f, "SmoothWidth initializes to desired width");
+        Assert(Math.Abs(rw.SmoothWidth("banner", 480f, 10.1) - 480f) < 0.01f, "SmoothWidth expands immediately");
+        Assert(Math.Abs(rw.SmoothWidth("banner", 468f, 15.0) - 480f) < 0.01f, "SmoothWidth holds width on <16px drop indefinitely");
+        Assert(Math.Abs(rw.SmoothWidth("banner", 420f, 15.1) - 480f) < 0.01f, "SmoothWidth holds >=16px drop at start of 1.2s timer");
+        Assert(Math.Abs(rw.SmoothWidth("banner", 420f, 16.2) - 480f) < 0.01f, "SmoothWidth holds >=16px drop before 1.2s elapses");
+        Assert(Math.Abs(rw.SmoothWidth("banner", 420f, 16.35) - 420f) < 0.01f, "SmoothWidth shrinks once >=16px drop persists for >=1.2s");
+        Assert(Math.Abs(rw.SmoothWidth("banner", 300f, 16.4, forceReset: true) - 300f) < 0.01f, "SmoothWidth forceReset shrinks immediately on severity/mode change");
+
+        // 6. Adversarial edges: NaN/Infinity/0/negative inputs and surrogate-pair safe truncation.
+        var badInputs = fitter.Fit("edge.nan", "Test", float.NaN, float.PositiveInfinity, -5f, ProportionalMeasure, minScale: float.NaN);
+        Assert(float.IsFinite(badInputs.FontSize) && badInputs.FontSize >= 1f && badInputs.Text == "Test",
+            "DynamicTextFitter handles NaN/Infinity/negative inputs without throwing");
+        string withSurrogate = "Heal \U0001F6E1\U0001F6E1\U0001F6E1 ShieldTankName";
+        var surrFit = fitter.Fit("edge.surr", withSurrogate, 14f, availWidth: 65f, availHeight: 24f, ProportionalMeasure);
+        bool validUtf16 = true;
+        for (int i = 0; i < surrFit.Text.Length; i++)
+        {
+            if (char.IsHighSurrogate(surrFit.Text[i]) && (i + 1 >= surrFit.Text.Length || !char.IsLowSurrogate(surrFit.Text[i + 1])))
+                validUtf16 = false;
+        }
+        Assert(validUtf16 && surrFit.Truncated && surrFit.MeasuredWidth <= 65.5f,
+            "DynamicTextFitter truncation preserves valid UTF-16 surrogate pairs");
+    }
+
+    private static void TestRaidHudSchemaMigrationMetamagicsAndHealChannels()
+    {
+        // 1. One-time RaidHudDefaultSchemaVersion migration on legacy shared & per-character JSON files.
+        string dir = Path.Combine(Path.GetTempPath(), "healers-helper-v163-mig-" + Guid.NewGuid());
+        try
+        {
+            Directory.CreateDirectory(dir);
+            var store = new SettingsStore(dir);
+            // Legacy JSON from v1.6.2: lacks RaidHudDefaultSchemaVersion and has RaidHudEnabled=false.
+            File.WriteAllText(store.ConfigPath, """{"PluginEnabled":true,"RaidHudEnabled":false,"HpThresholdPercent":60}""");
+            string charPath = store.GetCharacterConfigPath("Moonsea_Warned_Panther");
+            Directory.CreateDirectory(Path.GetDirectoryName(charPath)!);
+            File.WriteAllText(charPath, """{"PluginEnabled":true,"RaidHudEnabled":false,"HpThresholdPercent":55}""");
+
+            Settings migratedShared = store.Load();
+            Assert(migratedShared.RaidHudEnabled && migratedShared.RaidHudDefaultSchemaVersion == 1 && migratedShared.HpThresholdPercent == 60,
+                "Legacy shared JSON without RaidHudDefaultSchemaVersion migrates once to RaidHudEnabled=true");
+
+            Settings migratedChar = store.LoadForCharacter("Moonsea_Warned_Panther");
+            Assert(migratedChar.RaidHudEnabled && migratedChar.RaidHudDefaultSchemaVersion == 1 && migratedChar.HpThresholdPercent == 55,
+                "Legacy per-character JSON without RaidHudDefaultSchemaVersion migrates once to RaidHudEnabled=true");
+
+            // Once user closes Raid HUD (X button / /hh raid), RaidHudEnabled=false MUST stay closed across restarts!
+            migratedChar.RaidHudEnabled = false;
+            store.SaveForCharacter("Moonsea_Warned_Panther", migratedChar);
+            Settings reloadedClosed = store.LoadForCharacter("Moonsea_Warned_Panther");
+            Assert(!reloadedClosed.RaidHudEnabled && reloadedClosed.RaidHudDefaultSchemaVersion == 1,
+                "Closing Raid HUD after schema v1 stays RaidHudEnabled=false across restarts");
+
+            // 2. QuickCastEntry metamagic bit normalization, mutual exclusion, and JSON round-trip.
+            var rawEntry = new QuickCastEntry(0, 0, 0x70012345u, "Curative Admixture: Heal", 0.0, true)
+            {
+                MetamagicsOn = (ushort)(MetamagicFlags.Quicken | MetamagicFlags.Accelerate | (MetamagicFlags)0x4000),
+                MetamagicsOff = (ushort)(MetamagicFlags.Quicken | MetamagicFlags.Maximize),
+                Channel = HealChannel.Auto
+            };
+            var norm = rawEntry.Normalize();
+            Assert(norm.MetamagicsOn == (ushort)(MetamagicFlags.Quicken | MetamagicFlags.Accelerate)
+                   && norm.MetamagicsOff == (ushort)MetamagicFlags.Maximize
+                   && norm.Channel == HealChannel.Auto,
+                "QuickCastEntry.Normalize masks unknown metamagic bits and enforces On/Off mutual exclusion");
+            Assert(MetamagicCatalog.FormatShortSummary(norm.MetamagicsOn, norm.MetamagicsOff) == "+Qck,-Max,+Acc",
+                "MetamagicCatalog.FormatShortSummary formats concise On/Off summary");
+            Assert(MetamagicCatalog.SupportedMaskFor(0) == (ushort)MetamagicFlags.DefaultHealingMask,
+                "MetamagicCatalog.SupportedMaskFor(0) falls back to DefaultHealingMask");
+
+            reloadedClosed.QuickHealPriority =
+            [
+                norm,
+                new QuickCastEntry(2, 1, 0x70000CFDu, "Harm", 0.0, true) { Channel = HealChannel.Negative }
+            ];
+            store.SaveForCharacter("Moonsea_Warned_Panther", reloadedClosed);
+            Settings rt = store.LoadForCharacter("Moonsea_Warned_Panther");
+            Assert(rt.QuickHealPriority.Length == 2
+                   && rt.QuickHealPriority[0].MetamagicsOn == norm.MetamagicsOn
+                   && rt.QuickHealPriority[0].MetamagicsOff == norm.MetamagicsOff
+                   && rt.QuickHealPriority[1].Channel == HealChannel.Negative,
+                "SettingsStore JSON round-trips QuickCastEntry MetamagicsOn, MetamagicsOff, and Channel");
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, true);
+        }
+
+        // 3. HealerAbilityClassifier: IsHarmful healing/raise relevance + Auto heal channel inference + member compatibility.
+        Assert(HealerAbilityClassifier.IsHealingOrRaiseRelevant("True Resurrection", false)
+               && HealerAbilityClassifier.IsHealingOrRaiseRelevant("Harm", false)
+               && HealerAbilityClassifier.IsHealingOrRaiseRelevant("Inflict Critical Wounds", false)
+               && HealerAbilityClassifier.IsHealingOrRaiseRelevant("Negative Energy Burst", false)
+               && HealerAbilityClassifier.IsHealingOrRaiseRelevant("Curative Admixture: Inflict Serious", false)
+               && HealerAbilityClassifier.IsHealingOrRaiseRelevant("Healing Pillar", false)
+               && HealerAbilityClassifier.IsHealingOrRaiseRelevant("Spring to Summer", false)
+               && HealerAbilityClassifier.IsHealingOrRaiseRelevant("Scroll of Raise Dead", false)
+               && HealerAbilityClassifier.IsHealingOrRaiseRelevant("Mystery Dead Spell", canBeAppliedToTheDead: true),
+            "HealerAbilityClassifier marks healing, undead, repair, and raise abilities relevant even when IsHarmful=1");
+        Assert(!HealerAbilityClassifier.IsHealingOrRaiseRelevant("Fireball", false)
+               && !HealerAbilityClassifier.IsHealingOrRaiseRelevant("Charm Person", false)
+               && !HealerAbilityClassifier.IsHealingOrRaiseRelevant("Meteor Swarm", false),
+            "HealerAbilityClassifier rejects offensive/CC non-healing spells (including Charm vs Harm word boundary)");
+
+        Assert(HealerAbilityClassifier.InferAutoHealChannel("Reconstruct") == HealChannel.Repair
+               && HealerAbilityClassifier.InferAutoHealChannel("Curative Admixture: Repair Critical") == HealChannel.Repair
+               && HealerAbilityClassifier.InferAutoHealChannel("Harm") == HealChannel.Negative
+               && HealerAbilityClassifier.InferAutoHealChannel("Inflict Moderate Wounds") == HealChannel.Negative
+               && HealerAbilityClassifier.InferAutoHealChannel("Negative Energy Burst") == HealChannel.Negative
+               && HealerAbilityClassifier.InferAutoHealChannel("Death Aura") == HealChannel.Negative
+               && HealerAbilityClassifier.InferAutoHealChannel("Curative Admixture: Inflict Serious") == HealChannel.Negative
+               && HealerAbilityClassifier.InferAutoHealChannel("Heal") == HealChannel.Positive
+               && HealerAbilityClassifier.InferAutoHealChannel("Rejuvenation Cocoon") == HealChannel.Positive
+               && HealerAbilityClassifier.InferAutoHealChannel("Curative Admixture: Heal") == HealChannel.Positive,
+            "HealerAbilityClassifier.InferAutoHealChannel classifies Repair, Negative, and Positive abilities accurately");
+
+        var living = new WatchedMemberSnapshot(1, "Fleshy", 40, 200, 1, true, false, PositiveHealingMultiplier: 1f, NegativeHealingMultiplier: 0f, RepairHealingMultiplier: 0f);
+        var undead = new WatchedMemberSnapshot(2, "PaleMaster", 40, 200, 2, true, false, IsHealBlocked: true, PositiveHealingMultiplier: 0f, NegativeHealingMultiplier: 1f, RepairHealingMultiplier: 0f);
+        var construct = new WatchedMemberSnapshot(3, "Warforged", 40, 200, 3, true, false, IsHealBlocked: true, PositiveHealingMultiplier: 0f, NegativeHealingMultiplier: 0f, RepairHealingMultiplier: 1f);
+
+        Assert(HealerAbilityClassifier.CanMemberReceiveChannel(living, HealChannel.Positive)
+               && !HealerAbilityClassifier.CanMemberReceiveChannel(living, HealChannel.Negative)
+               && !HealerAbilityClassifier.CanMemberReceiveChannel(living, HealChannel.Repair)
+               && HealerAbilityClassifier.CanMemberReceiveChannel(living, HealChannel.Universal),
+            "CanMemberReceiveChannel accepts Positive/Universal and rejects Negative/Repair on living ally");
+        Assert(!HealerAbilityClassifier.CanMemberReceiveChannel(undead, HealChannel.Positive)
+               && HealerAbilityClassifier.CanMemberReceiveChannel(undead, HealChannel.Negative)
+               && !HealerAbilityClassifier.CanMemberReceiveChannel(undead, HealChannel.Repair)
+               && HealerAbilityClassifier.CanMemberReceiveChannel(undead, HealChannel.Universal),
+            "CanMemberReceiveChannel accepts Negative/Universal and rejects Positive/Repair on undead Pale Master");
+        Assert(!HealerAbilityClassifier.CanMemberReceiveChannel(construct, HealChannel.Positive)
+               && !HealerAbilityClassifier.CanMemberReceiveChannel(construct, HealChannel.Negative)
+               && HealerAbilityClassifier.CanMemberReceiveChannel(construct, HealChannel.Repair)
+               && HealerAbilityClassifier.CanMemberReceiveChannel(construct, HealChannel.Universal),
+            "CanMemberReceiveChannel accepts Repair/Universal and rejects Positive/Negative on heal-blocked construct");
+
+        QuickCastEntry[] posOnlyChain = [new QuickCastEntry(1, 1, 0, "Heal")];
+        QuickCastEntry[] multiChannelChain =
+        [
+            new QuickCastEntry(1, 1, 0, "Heal"),
+            new QuickCastEntry(1, 2, 0, "Harm"),
+            new QuickCastEntry(1, 3, 0, "Reconstruct")
+        ];
+        Assert(!HealerAbilityClassifier.HasCompatibleHealEntry(undead, posOnlyChain)
+               && HealerAbilityClassifier.HasCompatibleHealEntry(undead, multiChannelChain)
+               && HealerAbilityClassifier.HasCompatibleHealEntry(construct, multiChannelChain),
+            "HasCompatibleHealEntry unblocks Undead and Construct allies when compatible Negative/Repair entries exist");
+
+        // HealerState.Evaluate + SortForTriage honor isHealCompatible delegate for Pale Master / Artificer healers!
+        var channelState = new HealerState();
+        var sDef = new Settings();
+        var evalUndead = channelState.Evaluate(
+            [undead],
+            sDef,
+            10.0,
+            isHealCompatible: m => HealerAbilityClassifier.HasCompatibleHealEntry(m, multiChannelChain));
+        Assert(evalUndead.Severity == BannerSeverity.LowHp && evalUndead.AlertPlayerId == undead.Id,
+            "HealerState.Evaluate alerts on low Undead ally when healer has Negative heal configured");
     }
 }

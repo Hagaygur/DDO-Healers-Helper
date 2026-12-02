@@ -14,6 +14,10 @@ internal sealed class StatusHudWindow : Form
     private readonly IHealerEngineView _engine;
     private readonly HudSurface _surface = new();
     private readonly FontFamily _family = new("Segoe UI");
+    private readonly DynamicTextFitter _textFitter = new();
+    private int _lastRenderedColorArgb;
+    private int _lastRenderedFontSize = -1;
+    private bool _lastRenderedShowDragBox;
 
     private Settings _settings;
     private int _revision = -1;
@@ -282,39 +286,98 @@ internal sealed class StatusHudWindow : Form
                 _surface.Present(Handle, Location);
             }
 
+            _textFitter.ResetWidth("dh4.status");
+            _lastRenderedColorArgb = 0;
+            _lastRenderedFontSize = -1;
+            _lastRenderedShowDragBox = false;
             _needsPosition = false;
             return;
         }
 
         string text = string.IsNullOrWhiteSpace(frame.Text) ? " " : frame.Text;
         int fontPixels = Math.Clamp(frame.FontSizePixels, StatusHudPresentation.MinFontSizePixels, StatusHudPresentation.MaxFontSizePixels);
+        bool hasHint = frame.ShowDragBox && !string.IsNullOrWhiteSpace(frame.DragHint);
+
+        const int padX = 8;
+        const int padY = 4;
+        const int hintGap = 3;
+        int maxStatusWidth = Math.Max(64, (_screen.Width > 0 ? _screen.Width : 1920) - 16);
+        int maxStatusHeight = Math.Max(24, (_screen.Height > 0 ? _screen.Height : 1080) - 16);
+
+        (float Width, float Height) MeasureBold(string s, float px) =>
+            GdiPathTextMeasure.Measure(_family, FontStyle.Bold, px, s);
+        (float Width, float Height) MeasureRegular(string s, float px) =>
+            GdiPathTextMeasure.Measure(_family, FontStyle.Regular, px, s);
+
+        var (canonTextW, _) = MeasureBold(DynamicTextFitter.CanonicalizeDigits(text), fontPixels);
+        var (canonHintW, _) = hasHint
+            ? MeasureRegular(DynamicTextFitter.CanonicalizeDigits(frame.DragHint), 11f)
+            : (0f, 0f);
+        float canonContentW = Math.Max(canonTextW, canonHintW);
+        int idealWidth = Math.Min(maxStatusWidth, Math.Max(48, (int)Math.Ceiling(canonContentW) + (padX * 2)));
+
+        bool resetRatchet = reposition
+            || frame.TextColorArgb != _lastRenderedColorArgb
+            || fontPixels != _lastRenderedFontSize
+            || frame.ShowDragBox != _lastRenderedShowDragBox;
+        int width = Math.Min(
+            maxStatusWidth,
+            (int)Math.Ceiling(_textFitter.SmoothWidth(
+                "dh4.status",
+                idealWidth,
+                NowSeconds(),
+                shrinkDeltaThreshold: 16f,
+                shrinkHoldSeconds: 1.2,
+                forceReset: resetRatchet)));
+        _lastRenderedColorArgb = frame.TextColorArgb;
+        _lastRenderedFontSize = fontPixels;
+        _lastRenderedShowDragBox = frame.ShowDragBox;
+
+        float innerAvailW = Math.Max(32f, width - (padX * 2f));
+        float availTextH = Math.Max(10f, maxStatusHeight - (padY * 2f) - (hasHint ? 11f + hintGap : 0f));
+        FittedTextResult fittedText = _textFitter.Fit(
+            "dh4.status.text",
+            text,
+            fontPixels,
+            innerAvailW,
+            availTextH,
+            MeasureBold);
+
+        FittedTextResult fittedHint = default;
+        if (hasHint)
+        {
+            float availHintH = Math.Max(9f, maxStatusHeight - (padY * 2f) - fittedText.MeasuredHeight - hintGap);
+            fittedHint = _textFitter.Fit(
+                "dh4.status.hint",
+                frame.DragHint,
+                11f,
+                innerAvailW,
+                availHintH,
+                MeasureRegular);
+        }
 
         using var path = new GraphicsPath();
-        path.AddString(text, _family, (int)FontStyle.Bold, fontPixels, PointF.Empty, StringFormat.GenericTypographic);
+        path.AddString(fittedText.Text, _family, (int)FontStyle.Bold, fittedText.FontSize, PointF.Empty, StringFormat.GenericTypographic);
         var bounds = path.GetBounds();
         if (bounds.Width <= 0 || bounds.Height <= 0)
         {
-            bounds = new RectangleF(0, 0, fontPixels, fontPixels);
+            bounds = new RectangleF(0, 0, fittedText.FontSize, fittedText.FontSize);
         }
 
         GraphicsPath? hintPath = null;
         try
         {
             RectangleF hintBounds = RectangleF.Empty;
-            if (frame.ShowDragBox && !string.IsNullOrWhiteSpace(frame.DragHint))
+            if (hasHint)
             {
                 hintPath = new GraphicsPath();
-                hintPath.AddString(frame.DragHint, _family, (int)FontStyle.Regular, 11, PointF.Empty, StringFormat.GenericTypographic);
+                hintPath.AddString(fittedHint.Text, _family, (int)FontStyle.Regular, fittedHint.FontSize, PointF.Empty, StringFormat.GenericTypographic);
                 hintBounds = hintPath.GetBounds();
             }
 
-            const int padX = 8;
-            const int padY = 4;
-            const int hintGap = 3;
-
-            float contentW = Math.Max(bounds.Width, hintPath is not null ? hintBounds.Width : 0f);
-            int width = Math.Max(48, (int)Math.Ceiling(contentW) + (padX * 2));
-            int height = (int)Math.Ceiling(bounds.Height) + (padY * 2) + (hintPath is not null ? (int)Math.Ceiling(hintBounds.Height) + hintGap : 0);
+            int height = Math.Min(
+                maxStatusHeight,
+                (int)Math.Ceiling(bounds.Height) + (padY * 2) + (hintPath is not null ? (int)Math.Ceiling(hintBounds.Height) + hintGap : 0));
 
             bool sizeChanged = _surface.Size.Width != width || _surface.Size.Height != height;
             _surface.Resize(width, height);
@@ -377,9 +440,14 @@ internal sealed class StatusHudWindow : Form
                 g.DrawRectangle(border, 0.75f, 0.75f, width - 1.5f, height - 1.5f);
             }
 
-            using (var outline = new Pen(Color.FromArgb(230, 0, 0, 0), 2.0f) { LineJoin = LineJoin.Round })
-            using (var fill = new SolidBrush(Color.FromArgb(frame.TextColorArgb)))
+            RectangleF textClip = frame.ShowDragBox
+                ? new RectangleF(2f, 1f, Math.Max(1f, width - 4f), Math.Max(1f, height - 2f))
+                : new RectangleF(0f, 0f, width, height);
+            g.SetClip(textClip);
+            try
             {
+                using var outline = new Pen(Color.FromArgb(230, 0, 0, 0), 2.0f) { LineJoin = LineJoin.Round };
+                using var fill = new SolidBrush(Color.FromArgb(frame.TextColorArgb));
                 g.DrawPath(outline, path);
                 g.FillPath(fill, path);
                 if (hintPath is not null)
@@ -387,6 +455,10 @@ internal sealed class StatusHudWindow : Form
                     using var hintFill = new SolidBrush(Color.FromArgb(235, 220, 232, 248));
                     g.FillPath(hintFill, hintPath);
                 }
+            }
+            finally
+            {
+                g.ResetClip();
             }
 
             g.Flush();

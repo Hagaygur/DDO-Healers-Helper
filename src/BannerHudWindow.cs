@@ -17,6 +17,10 @@ internal sealed class BannerHudWindow : Form
     private readonly Action<string> _status;
     private readonly HudSurface _surface = new();
     private readonly FontFamily _family = new("Segoe UI");
+    private readonly DynamicTextFitter _textFitter = new();
+    private int _lastRenderedFontSize = -1;
+    private bool _lastRenderedEditing;
+    private bool _lastRenderedSoulstone;
 
     private Settings _settings;
     private int _revision = -1;
@@ -653,6 +657,10 @@ internal sealed class BannerHudWindow : Form
         if (!frame.Visible)
         {
             ClearSurfaceToTransparent();
+            _textFitter.ResetWidth("dh4.banner");
+            _lastRenderedFontSize = -1;
+            _lastRenderedEditing = false;
+            _lastRenderedSoulstone = false;
             _needsPosition = false;
             return;
         }
@@ -664,12 +672,75 @@ internal sealed class BannerHudWindow : Form
         int secondaryPixels = Math.Clamp((int)Math.Round(primaryPixels * 0.42), 12, 58);
         bool hasSecondary = !string.IsNullOrWhiteSpace(secondaryText);
 
+        int padX = Math.Clamp((int)Math.Round(28 * scale), 12, 64);
+        int padY = Math.Clamp((int)Math.Round(16 * scale), 8, 40);
+        int lineGap = Math.Clamp((int)Math.Round(8 * scale), 4, 20);
+        int borderThickness = Math.Clamp((int)Math.Round(4 * scale), 2, 8);
+        bool hasHpBar = frame.HpBarPercent.HasValue;
+        int barHeight = hasHpBar ? Math.Clamp((int)Math.Round(7 * scale), 4, 12) : 0;
+        int barGap = hasHpBar ? Math.Clamp((int)Math.Round(6 * scale), 3, 12) : 0;
+
+        int maxBannerWidth = Math.Max(180, (_screen.Width > 0 ? _screen.Width : 1920) - 24);
+        int maxBannerHeight = Math.Max(64, (_screen.Height > 0 ? _screen.Height : 1080) - 24);
+        int minBannerWidth = Math.Min(Math.Clamp((int)Math.Round(420 * scale), 180, 960), maxBannerWidth);
+
+        (float Width, float Height) MeasureBold(string s, float px) =>
+            GdiPathTextMeasure.Measure(_family, FontStyle.Bold, px, s);
+
+        var (canonPrimaryW, _) = MeasureBold(DynamicTextFitter.CanonicalizeDigits(primaryText), primaryPixels);
+        var (canonSecondaryW, _) = hasSecondary
+            ? MeasureBold(DynamicTextFitter.CanonicalizeDigits(secondaryText), secondaryPixels)
+            : (0f, 0f);
+        float canonContentW = Math.Max(canonPrimaryW, canonSecondaryW);
+        int idealWidth = Math.Min(maxBannerWidth, Math.Max(minBannerWidth, (int)Math.Ceiling(canonContentW) + (padX * 2)));
+
+        bool resetRatchet = reposition
+            || primaryPixels != _lastRenderedFontSize
+            || _editing != _lastRenderedEditing
+            || frame.IsSoulstone != _lastRenderedSoulstone;
+        int width = Math.Min(
+            maxBannerWidth,
+            (int)Math.Ceiling(_textFitter.SmoothWidth(
+                "dh4.banner",
+                idealWidth,
+                NowSeconds(),
+                shrinkDeltaThreshold: 16f,
+                shrinkHoldSeconds: 1.2,
+                forceReset: resetRatchet)));
+        _lastRenderedFontSize = primaryPixels;
+        _lastRenderedEditing = _editing;
+        _lastRenderedSoulstone = frame.IsSoulstone;
+
+        float innerAvailW = Math.Max(32f, width - (padX * 2f));
+        float hpReserve = hasHpBar ? barHeight + barGap : 0f;
+        float availPrimaryH = Math.Max(16f, maxBannerHeight - (padY * 2f) - hpReserve - (hasSecondary ? lineGap + 12f : 0f));
+        FittedTextResult fittedPrimary = _textFitter.Fit(
+            "dh4.banner.primary",
+            primaryText,
+            primaryPixels,
+            innerAvailW,
+            availPrimaryH,
+            MeasureBold);
+
+        FittedTextResult fittedSecondary = default;
+        if (hasSecondary)
+        {
+            float availSecondaryH = Math.Max(12f, maxBannerHeight - (padY * 2f) - hpReserve - fittedPrimary.MeasuredHeight - lineGap);
+            fittedSecondary = _textFitter.Fit(
+                "dh4.banner.secondary",
+                secondaryText,
+                secondaryPixels,
+                innerAvailW,
+                availSecondaryH,
+                MeasureBold);
+        }
+
         using var primaryPath = new GraphicsPath();
-        primaryPath.AddString(primaryText, _family, (int)FontStyle.Bold, primaryPixels, PointF.Empty, StringFormat.GenericTypographic);
+        primaryPath.AddString(fittedPrimary.Text, _family, (int)FontStyle.Bold, fittedPrimary.FontSize, PointF.Empty, StringFormat.GenericTypographic);
         var primaryBounds = primaryPath.GetBounds();
         if (primaryBounds.Width <= 0 || primaryBounds.Height <= 0)
         {
-            primaryBounds = new RectangleF(0, 0, primaryPixels, primaryPixels);
+            primaryBounds = new RectangleF(0, 0, fittedPrimary.FontSize, fittedPrimary.FontSize);
         }
 
         GraphicsPath? secondaryPath = null;
@@ -679,24 +750,15 @@ internal sealed class BannerHudWindow : Form
             if (hasSecondary)
             {
                 secondaryPath = new GraphicsPath();
-                secondaryPath.AddString(secondaryText, _family, (int)FontStyle.Bold, secondaryPixels, PointF.Empty, StringFormat.GenericTypographic);
+                secondaryPath.AddString(fittedSecondary.Text, _family, (int)FontStyle.Bold, fittedSecondary.FontSize, PointF.Empty, StringFormat.GenericTypographic);
                 secondaryBounds = secondaryPath.GetBounds();
             }
 
-            int padX = Math.Clamp((int)Math.Round(28 * scale), 12, 64);
-            int padY = Math.Clamp((int)Math.Round(16 * scale), 8, 40);
-            int lineGap = Math.Clamp((int)Math.Round(8 * scale), 4, 20);
-            int borderThickness = Math.Clamp((int)Math.Round(4 * scale), 2, 8);
-            bool hasHpBar = frame.HpBarPercent.HasValue;
-            int barHeight = hasHpBar ? Math.Clamp((int)Math.Round(7 * scale), 4, 12) : 0;
-            int barGap = hasHpBar ? Math.Clamp((int)Math.Round(6 * scale), 3, 12) : 0;
-
-            float contentWidth = Math.Max(primaryBounds.Width, hasSecondary ? secondaryBounds.Width : 0f);
-            int minBannerWidth = Math.Clamp((int)Math.Round(420 * scale), 180, 960);
-            int width = Math.Max(minBannerWidth, (int)Math.Ceiling(contentWidth) + (padX * 2));
-            int height = (int)Math.Ceiling(primaryBounds.Height) + (padY * 2)
+            int height = Math.Min(
+                maxBannerHeight,
+                (int)Math.Ceiling(primaryBounds.Height) + (padY * 2)
                 + (hasSecondary ? (int)Math.Ceiling(secondaryBounds.Height) + lineGap : 0)
-                + (hasHpBar ? barHeight + barGap : 0);
+                + (hasHpBar ? barHeight + barGap : 0));
 
             bool sizeChanged = _surface.Size.Width != width || _surface.Size.Height != height;
             _surface.Resize(width, height);
@@ -800,9 +862,16 @@ internal sealed class BannerHudWindow : Form
 
             float primaryOutlineWidth = Math.Clamp((float)(3.0 * scale), 1.8f, 5.5f);
             float subOutlineWidth = Math.Clamp((float)(2.0 * scale), 1.4f, 3.8f);
-            using (var outline = new Pen(Color.FromArgb(225, 0, 0, 0), primaryOutlineWidth) { LineJoin = LineJoin.Round })
-            using (var fill = new SolidBrush(Color.FromArgb(frame.TextColorArgb)))
+            RectangleF textClip = new(
+                borderThickness + 2f,
+                borderThickness + 1f,
+                Math.Max(1f, width - ((borderThickness + 2f) * 2f)),
+                Math.Max(1f, height - ((borderThickness + 1f) * 2f)));
+            g.SetClip(textClip);
+            try
             {
+                using var outline = new Pen(Color.FromArgb(225, 0, 0, 0), primaryOutlineWidth) { LineJoin = LineJoin.Round };
+                using var fill = new SolidBrush(Color.FromArgb(frame.TextColorArgb));
                 g.DrawPath(outline, primaryPath);
                 g.FillPath(fill, primaryPath);
                 if (secondaryPath is not null)
@@ -811,6 +880,10 @@ internal sealed class BannerHudWindow : Form
                     g.DrawPath(subOutline, secondaryPath);
                     g.FillPath(fill, secondaryPath);
                 }
+            }
+            finally
+            {
+                g.ResetClip();
             }
 
             g.Flush();

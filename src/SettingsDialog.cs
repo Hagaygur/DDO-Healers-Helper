@@ -438,6 +438,23 @@ internal sealed class SettingsDialog : Form
         AcceptButton = save;
         CancelButton = cancel;
         Controls.Add(root);
+
+        void UpdateWrappedLabelBounds()
+        {
+            int maxW = Math.Max(420, ClientSize.Width - 68);
+            Size maxSz = new(maxW, 0);
+            if (_lsCompatibilityNoteLabel.MaximumSize != maxSz) _lsCompatibilityNoteLabel.MaximumSize = maxSz;
+            if (_raidKeymapLabel.MaximumSize != maxSz) _raidKeymapLabel.MaximumSize = maxSz;
+            if (_status.MaximumSize != maxSz) _status.MaximumSize = maxSz;
+        }
+
+        FitComboDropDownWidth(_mode);
+        FitComboDropDownWidth(_themeCombo);
+        FitComboDropDownWidth(_targetMethod);
+        EnsureNumericWidthsFit();
+        UpdateWrappedLabelBounds();
+        Resize += (_, _) => UpdateWrappedLabelBounds();
+
         _themeCombo.SelectedIndexChanged += (_, _) =>
         {
             UiTheme selected = (UiTheme)Math.Clamp(_themeCombo.SelectedIndex, 0, UiThemePalette.All.Length - 1);
@@ -718,6 +735,7 @@ internal sealed class SettingsDialog : Form
             _settings.StatusHudX = live.StatusHudX;
             _settings.StatusHudY = live.StatusHudY;
             _settings.RaidHudEnabled = live.RaidHudEnabled;
+            _settings.RaidHudDefaultSchemaVersion = live.RaidHudDefaultSchemaVersion;
             _settings.RaidHudX = live.RaidHudX;
             _settings.RaidHudY = live.RaidHudY;
             _settings.QuickHealHotbar = live.QuickHealHotbar;
@@ -876,6 +894,48 @@ internal sealed class SettingsDialog : Form
         AutoSizeMode = AutoSizeMode.GrowAndShrink,
         WrapContents = true
     };
+
+    private void EnsureNumericWidthsFit()
+    {
+        void FitNumeric(NumericUpDown num, string sample)
+        {
+            int needed = TextRenderer.MeasureText(sample, num.Font).Width + 32;
+            if (num.Width < needed) num.Width = needed;
+        }
+
+        void FitBox(TextBox box, string sample)
+        {
+            int needed = TextRenderer.MeasureText(sample, box.Font).Width + 16;
+            if (box.Width < needed) box.Width = needed;
+        }
+
+        FitNumeric(_threshold, "95");
+        FitNumeric(_hysteresis, "20");
+        FitNumeric(_deadSeconds, "60");
+        FitNumeric(_maxAlertSeconds, "120");
+        FitNumeric(_fallbackDeathHp, "-5000");
+        FitNumeric(_saveWindowSeconds, "15.0");
+        FitNumeric(_selfCastWindowSeconds, "15.0");
+        FitNumeric(_minHealDelta, "200");
+        FitNumeric(_bannerOpacity, "255");
+        FitNumeric(_flashInterval, "1000");
+        FitNumeric(_targetCooldown, "30.0");
+        FitNumeric(_restoreDelay, "5.0");
+        FitBox(_fontSize, "140");
+        FitBox(_statusFontSize, "48");
+    }
+
+    private static void FitComboDropDownWidth(ComboBox combo)
+    {
+        int maxW = combo.Width;
+        foreach (object? item in combo.Items)
+        {
+            string s = item?.ToString() ?? "";
+            int w = TextRenderer.MeasureText(s, combo.Font).Width + 24;
+            if (w > maxW) maxW = w;
+        }
+        combo.DropDownWidth = Math.Min(Math.Max(combo.Width, maxW), 420);
+    }
 
     private static Label MakeFieldLabel(string text) => new()
     {

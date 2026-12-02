@@ -812,6 +812,10 @@ internal static class Program
             await mock.InvokeChatCommandAsync("hh", "deathhp -450");
             await mock.InvokeChatCommandAsync("hh", "theme cannith");
             await mock.InvokeChatCommandAsync("hh", "theme feywild");
+            // RaidHudEnabled now defaults to true (schema v1): first /hh raid toggles true -> false, second toggles false -> true!
+            await mock.InvokeChatCommandAsync("hh", "raid");
+            if ((bool)getSettingsMethod.Invoke(engine, null)!.GetType().GetProperty("RaidHudEnabled")!.GetValue(getSettingsMethod.Invoke(engine, null)!)!)
+                throw new Exception("First /hh raid should toggle default RaidHudEnabled=true -> false");
             await mock.InvokeChatCommandAsync("hh", "raid");
             await mock.InvokeChatCommandAsync("hh", "mute Tank");
             await mock.InvokeChatCommandAsync("hh", "status");
@@ -1326,9 +1330,10 @@ internal static class Program
             MethodInfo filterMethod = engineType.GetMethod("FilterBuildAbilities", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)!;
             Array cocoonMatches = (Array)filterMethod.Invoke(null, new object[] { bigPool, "cocoon angel", 0, true })!;
             Array harmNonHarmful = (Array)filterMethod.Invoke(null, new object[] { bigPool, "harm", 0, true })!;
-            Array harmAll = (Array)filterMethod.Invoke(null, new object[] { bigPool, "harm", 0, false })!;
-            if (cocoonMatches.Length != 1 || harmNonHarmful.Length != 0 || harmAll.Length != 1)
-                throw new Exception($"FilterBuildAbilities 250+ skill filter failed: cocoon={cocoonMatches.Length}, harmFiltered={harmNonHarmful.Length}, harmAll={harmAll.Length}");
+            Array synthHarmfulFiltered = (Array)filterMethod.Invoke(null, new object[] { bigPool, "0x79000000", 0, true })!;
+            Array synthHarmfulAll = (Array)filterMethod.Invoke(null, new object[] { bigPool, "0x79000000", 0, false })!;
+            if (cocoonMatches.Length != 1 || harmNonHarmful.Length != 1 || synthHarmfulFiltered.Length != 0 || synthHarmfulAll.Length != 1)
+                throw new Exception($"FilterBuildAbilities 250+ skill filter failed: cocoon={cocoonMatches.Length}, harmKept={harmNonHarmful.Length}, synthFiltered={synthHarmfulFiltered.Length}, synthAll={synthHarmfulAll.Length}");
 
             // Verify UI AddQuickCastEntryToDraft deduplication & cap.
             MethodInfo addQcMethod = uiType.GetMethod("AddQuickCastEntryToDraft", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)!;
@@ -1475,10 +1480,352 @@ internal static class Program
                 if (charADocAfterDirectSwap.RootElement.GetProperty("HpThresholdPercent").GetInt32() != 66)
                     throw new Exception("Bug #4 regression: blank-name CharB contaminated CharA's per-character profile!");
             }
-            // Restore HealerSelf for Scenario J logout/dispose verification.
+            // Restore HealerSelf for Scenario K (DH5 Scroll/Item Cooldown Spec + DynamicTextFitter) & Scenario J.
             mock.SetActiveSelf(mock.Self);
             await (Task)tickOnce.Invoke(engine, null)!;
             Console.WriteLine("PASS Round-2 Audit Regressions (#1 0x10002253 LOH charges, #2 Spell_Master+GRS+InstanceProps, #3 cache recovery, #4 char-swap isolation)");
+
+            // Scenario K: DH5 Cooldown Spec Parity — Item/Scroll hotbar shortcuts (ItemIid != 0, ShortcutType == 2),
+            //             Spell (0x100011AF) -> Spell_Master (0x100011CB) hop, IUInt32Property-only cooldown timer IDs
+            //             (where GetUInt32PropertyValue & GetPropertyIdProperty return null!), and float/int/uint timer values!
+            const uint healScrollItemDid = 0x74000001u;
+            const uint healScrollSpellDid = 0x74000002u;
+            const uint healScrollMasterDid = 0x74000003u;
+            const uint healScrollTimerPropId = 0x20007401u;
+            const uint fallbackScrollItemDid = 0x74000010u;
+            const uint fallbackScrollTimerPropId = 0x20007402u;
+
+            // Simulate the live DH5 SDK quirk where GetUInt32PropertyValue AND GetPropertyIdProperty return null
+            // on 0x10001DCA/0x100011AF/0x100011CB, leaving ONLY GetProperty(pid) as IUInt32Property!
+            mock.RegisterWeenie(healScrollItemDid, "Scroll of Heal", new Dictionary<uint, object>
+            {
+                [0x100011AFu] = healScrollSpellDid
+            }, rawUInt32Only: true);
+            mock.RegisterWeenie(healScrollSpellDid, "Heal (Scroll)", new Dictionary<uint, object>
+            {
+                [0x100011CBu] = healScrollMasterDid
+            }, rawUInt32Only: true);
+            mock.RegisterWeenie(healScrollMasterDid, "Heal Master", new Dictionary<uint, object>
+            {
+                [0x10001DCAu] = healScrollTimerPropId,
+                [0x10001DCBu] = 6.0
+            }, rawUInt32Only: true);
+            mock.RegisterWeenie(fallbackScrollItemDid, "Scroll of Mass Cure", new Dictionary<uint, object>
+            {
+                [0x10001AE6u] = true,
+                [0x10001DCAu] = fallbackScrollTimerPropId,
+                [0x10001DCBu] = 4.0
+            }, rawUInt32Only: true);
+
+            mock.HotbarSlots.Add(new MockHotbarSlot(Bar0: 4, Slot0: 0, RefDid: healScrollItemDid, ItemIid: 0x99000001UL, ShortcutType: 2));
+            mock.HotbarSlots.Add(new MockHotbarSlot(Bar0: 4, Slot0: 1, RefDid: fallbackScrollItemDid, ItemIid: 0x99000002UL, ShortcutType: 2));
+
+            // 1. ScanBuildAbilitiesAsync must include ItemIid != 0 scroll shortcuts with resolved Name & ActionDid!
+            Array scannedScrolls = (Array)(await InvokeGenericTaskAsObjectAsync(scanBuildMethod, engine))!;
+            object? healScrollAbility = scannedScrolls.Cast<object>().FirstOrDefault(e =>
+                (int)e.GetType().GetProperty("Hotbar")!.GetValue(e)! == 5
+                && (int)e.GetType().GetProperty("Slot")!.GetValue(e)! == 1);
+            if (healScrollAbility is null
+                || (string)healScrollAbility.GetType().GetProperty("Name")!.GetValue(healScrollAbility)! != "Scroll of Heal"
+                || (uint)healScrollAbility.GetType().GetProperty("ActionDid")!.GetValue(healScrollAbility)! != healScrollItemDid
+                || Math.Abs((double)healScrollAbility.GetType().GetProperty("BaseCooldownSeconds")!.GetValue(healScrollAbility)! - 6.0) > 0.01)
+            {
+                throw new Exception("Scenario K: ScanBuildAbilitiesAsync failed to resolve ItemIid!=0 Heal Scroll via 0x100011AF -> 0x100011CB -> IUInt32Property");
+            }
+
+            // 2. Configure priority rotation with hotbar-only entries (ActionDid=0) pointing to Bar 5 Slot 1 & Slot 2,
+            //    verify RefreshHotbarDidMap maps ItemIid!=0 shortcuts, hydrates float timer prop on Self, skips CD scroll,
+            //    and casts fallback scroll on Bar 5 Slot 2!
+            Type scrollQcEntryType = pluginAsm.GetType("VoK.HealersHelper.QuickCastEntry")!;
+            object scrollEntry1 = Activator.CreateInstance(scrollQcEntryType, 5, 1, 0u, "Scroll of Heal", 0.0, true)!;
+            object scrollEntry2 = Activator.CreateInstance(scrollQcEntryType, 5, 2, 0u, "Scroll of Mass Cure", 0.0, true)!;
+            Array scrollPriorityArr = Array.CreateInstance(scrollQcEntryType, 2);
+            scrollPriorityArr.SetValue(scrollEntry1, 0);
+            scrollPriorityArr.SetValue(scrollEntry2, 1);
+
+            object scrollSettings = getSettingsMethod.Invoke(engine, null)!;
+            scrollSettings.GetType().GetProperty("QuickHealPriority")!.SetValue(scrollSettings, scrollPriorityArr);
+            engineType.GetMethod("SaveSettings")!.Invoke(engine, new[] { scrollSettings });
+
+            mock.ServerTimestamp = 5000.0;
+            mock.Self.FloatProps[healScrollTimerPropId] = 5006.5f; // Float timer value in server time!
+            mock.Self.IntProps[fallbackScrollTimerPropId] = 4990;  // Expired int timer value in server time!
+            mock.Tank.HitPoints = 40;
+            mock.Tank.MaxHitPoints = 200;
+            mock.Tank.LifeStateValue = mock.LifeStateAlive;
+            mock.Tank.PositiveHealingMultiplier = 1.0f;
+            mock.Tank.Position = new Vector3(5f, 0f, 0f);
+            mock.Self.Position = new Vector3(0f, 0f, 0f);
+            mock.InvokeHotbarCalls.Clear();
+            mock.SelfUpdatePropertiesCalls.Clear();
+
+            // Force hotbar map refresh & tick to hydrate scroll cooldown timer properties.
+            engineType.GetField("_lastHotbarMapRefreshAt", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(engine, double.NegativeInfinity);
+            await (Task)tickOnce.Invoke(engine, null)!;
+
+            bool hydratedScrollTimer = mock.SelfUpdatePropertiesCalls.Any(arr => arr.Contains(healScrollTimerPropId));
+            if (!hydratedScrollTimer)
+                throw new Exception("Scenario K: Heal Scroll cooldown timer prop (0x20007401) was NOT hydrated on Self for ItemIid!=0 hotbar shortcut");
+
+            object[] qcScrollArgs = [null!];
+            bool scrollCastOk = (bool)engineType.GetMethod("QuickCastCriticalNow")!.Invoke(engine, qcScrollArgs)!;
+            if (!scrollCastOk || mock.InvokeHotbarCalls.Count != 1 || mock.InvokeHotbarCalls[0].Bar != 4 || mock.InvokeHotbarCalls[0].Slot != 1)
+                throw new Exception($"Scenario K: Expected scroll #1 (float server CD) to be skipped and fallback scroll #2 (Bar 5 Slot 2) cast; ok={scrollCastOk}, calls={mock.InvokeHotbarCalls.Count}, summary='{qcScrollArgs[0]}'");
+
+            // 3. OnHotbarUsage for ItemIid!=0 scroll with hydratable server timer applies short 0.25s debounce (no fake 6s lockout),
+            //    while non-server-timer scroll uses BaseCooldownSeconds!
+            mock.Self.FloatProps[healScrollTimerPropId] = 4990.0f;
+            await (Task)tickOnce.Invoke(engine, null)!;
+            await mock.RaiseHotbarUsageAsync(bar0: 4, slot0: 0, refDid: healScrollItemDid, itemIid: 0x99000001UL, shortcutType: 2);
+            object scrollReadySnap = engineType.GetMethod("GetQuickCastReadinessSnapshot", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!.Invoke(engine, null)!;
+            Array scrollHealReadinessArr = (Array)scrollReadySnap.GetType().GetProperty("HealReadiness")!.GetValue(scrollReadySnap)!;
+            object scroll1Readiness = scrollHealReadinessArr.GetValue(0)!;
+            string scroll1State = scroll1Readiness.GetType().GetProperty("State")!.GetValue(scroll1Readiness)!.ToString()!;
+            double scroll1Rem = (double)scroll1Readiness.GetType().GetProperty("CooldownRemainingSeconds")!.GetValue(scroll1Readiness)!;
+            if (scroll1State != "OnCooldown" || scroll1Rem > 0.30)
+                throw new Exception($"Scenario K: Expected short <=0.25s debounce on server-timer scroll (state={scroll1State}, rem={scroll1Rem:0.00}s)");
+
+            // 4. Verify DynamicTextFitter is compiled cleanly into DH5 assembly and enforces anti-jitter scaling.
+            Type fitterType = pluginAsm.GetType("VoK.HealersHelper.DynamicTextFitter")!;
+            object dh5Fitter = Activator.CreateInstance(fitterType)!;
+            MethodInfo computeScaleMethod = fitterType.GetMethod("ComputeScale")!;
+            float s1 = (float)computeScaleMethod.Invoke(dh5Fitter, new object[] { "dh5.row", 200f, 16f, 150f, 24f, 0.58f })!;
+            float s2 = (float)computeScaleMethod.Invoke(dh5Fitter, new object[] { "dh5.row", 200f, 16f, 155f, 24f, 0.58f })!;
+            if (Math.Abs(s1 - 0.75f) > 0.001f || Math.Abs(s2 - 0.75f) > 0.001f)
+                throw new Exception($"Scenario K: DH5 DynamicTextFitter hysteresis mismatch ({s1} -> {s2})");
+
+            Console.WriteLine("PASS Scenario K: DH5 Item/Scroll (ItemIid!=0) hotbar cooldowns, 0x100011AF Spell hop, IUInt32Property fallback, float/int timer props, and DynamicTextFitter");
+
+            // Scenario M: v1.6.3 6-Deliverable End-to-End Smoke
+            //   (1) RaidHudEnabled default + SetRaidHudEnabled(false) X-close persistence
+            //   (2) ResolveEntryDisplayName for empty-Name hotbar entries
+            //   (3) Mid-session empty GetSpellbooks() -> ICharacter trained spells + Feat GrantedSpell + active SLA preservation
+            //       + IsHarmful healing/raise visibility + 0x0000011C IStringInfoProperty Res Scroll name
+            //   (4) Res Scroll Inventory_CanBeEquipped == 1 1-click equip+auto-cast follow-up without premature lockout
+            //   (5) Per-spell Metamagics owned masking + backward Bar 20 Slot 10 auto-bind + PinActionToFreeHotbarSlot
+            //   (6) Positive / Negative (Undead) / Repair (Construct) Heal Channel routing!
+            const uint trainedHealSpellDid = 0x75000001u;
+            const uint trainedHarmSpellDid = 0x75000002u;
+            const uint trainedReconstructDid = 0x75000003u;
+            const uint fireballHarmfulDid = 0x75000004u;
+            const uint activeCocoonSlaDid = 0x75000010u;
+            const uint cocoonGrantedSpellDid = 0x75000011u;
+            const uint cocoonMasterDid = 0x75000012u;
+            const uint resScrollDid = 0x70005368u;
+            const uint resScrollUsageDid = 0x70002E22u;
+            const uint resScrollTimerProp = 0x10001EF0u;
+
+            mock.RegisterWeenie(trainedHealSpellDid, "Curative Admixture: Heal", new Dictionary<uint, object>
+            {
+                [0x10001AE6u] = true,
+                [0x1000204Cu] = 0x081Eu, // Empower|EmpH|Max|Quicken|Accelerate
+                [0x10001DCBu] = 6.0
+            });
+            mock.RegisterWeenie(trainedHarmSpellDid, "Harm", new Dictionary<uint, object>
+            {
+                [0x10001AE6u] = true,
+                [0x1000275Cu] = true, // IsHarmful == 1!
+                [0x10001DCBu] = 4.0
+            });
+            mock.RegisterWeenie(trainedReconstructDid, "Reconstruct", new Dictionary<uint, object>
+            {
+                [0x10001AE6u] = true,
+                [0x10001DCBu] = 5.0
+            });
+            mock.RegisterWeenie(fireballHarmfulDid, "Fireball", new Dictionary<uint, object>
+            {
+                [0x10001AE6u] = true,
+                [0x1000275Cu] = true, // Offensive harmful spell -> MUST stay hidden under Non-Harmful Only!
+                [0x10001DCBu] = 3.0
+            });
+            // Active SLA Feat (IsActive==true) -> GrantedSpell (0x1000354D) -> Spell_Master (0x100011CB) with 0x1000204C!
+            mock.RegisterWeenie(activeCocoonSlaDid, "Rejuvenation Cocoon", new Dictionary<uint, object>
+            {
+                [0x10001AE6u] = true,
+                [0x10003BE4u] = 12,
+                [0x1000354Du] = cocoonGrantedSpellDid,
+                [0x10001DCBu] = 12.0
+            });
+            mock.RegisterWeenie(cocoonGrantedSpellDid, "Rejuvenation Cocoon", new Dictionary<uint, object>
+            {
+                [0x100011CBu] = cocoonMasterDid
+            });
+            mock.RegisterWeenie(cocoonMasterDid, "Cocoon Master", new Dictionary<uint, object>
+            {
+                [0x1000204Cu] = 0x001Fu
+            });
+            // Scroll of Raise Dead with empty props.Name, real name ONLY in 0x0000011C IStringInfoProperty,
+            // Inventory_CanBeEquipped (0x100019FC) == true, UsageActionDid -> 0x10001EF0 (6.0s)!
+            mock.RegisterWeenie(resScrollDid, "", new Dictionary<uint, object>
+            {
+                [0x0000011Cu] = "Scroll of Raise Dead",
+                [0x100019FCu] = true,
+                [0x10001AE9u] = resScrollUsageDid
+            });
+            mock.RegisterWeenie(resScrollUsageDid, "", new Dictionary<uint, object>
+            {
+                [0x10001DC6u] = resScrollTimerProp,
+                [0x10001DCBu] = 6.0,
+                [0x10000FC0u] = true // Effect_CanBeAppliedToTheDead
+            });
+
+            // (M1) Empty GetSpellbooks() -> ICharacter.Properties trained spells + Res Scroll 0x0000011C name + active SLA + IsHarmful filter!
+            mock.PreparedSpellDids.Clear();
+            mock.KnownSpellDids.Clear();
+            mock.CharacterTrainedSpellDids.AddRange([trainedHealSpellDid, trainedHarmSpellDid, trainedReconstructDid, fireballHarmfulDid]);
+            mock.CharacterBuildFeatDids.Add(activeCocoonSlaDid);
+            mock.HotbarSlots.Add(new MockHotbarSlot(Bar0: 3, Slot0: 0, RefDid: trainedHealSpellDid, ItemIid: 0, ShortcutType: 1));
+            mock.HotbarSlots.Add(new MockHotbarSlot(Bar0: 5, Slot0: 0, RefDid: resScrollDid, ItemIid: 0x99000099UL, ShortcutType: 2));
+
+            object cocoonMeta = resolveMetaMethod.Invoke(engine, new object[] { activeCocoonSlaDid })!;
+            if ((uint)cocoonMeta.GetType().GetProperty("ResolvedActionDid")!.GetValue(cocoonMeta)! != activeCocoonSlaDid
+                || (int)cocoonMeta.GetType().GetProperty("SpCost")!.GetValue(cocoonMeta)! != 12
+                || (ushort)cocoonMeta.GetType().GetProperty("AllowedMetamagicMask")!.GetValue(cocoonMeta)! != 0x001Fu)
+            {
+                throw new Exception("Scenario M: Active SLA Feat must keep outer Feat DID & SpCost while harvesting AllowedMetamagicMask via 0x1000354D -> 0x100011CB");
+            }
+
+            Array scannedM = (Array)(await InvokeGenericTaskAsObjectAsync(scanBuildMethod, engine))!;
+            var scannedMList = scannedM.Cast<object>().ToList();
+            bool hasResScrollName = scannedMList.Any(e => (string)e.GetType().GetProperty("Name")!.GetValue(e)! == "Scroll of Raise Dead");
+            bool hasTrainedHarm = scannedMList.Any(e => (uint)e.GetType().GetProperty("ActionDid")!.GetValue(e)! == trainedHarmSpellDid);
+            if (!hasResScrollName || !hasTrainedHarm)
+                throw new Exception($"Scenario M: ScanBuildAbilitiesAsync missing Res Scroll ({hasResScrollName}) or ICharacter trained Harm ({hasTrainedHarm})");
+
+            // ScanKnownSpellsAsync also harvests ICharacter trained spells when GetSpellbooks() is empty!
+            MethodInfo scanKnownAsync = engineType.GetMethod("ScanKnownSpellsAsync", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!;
+            Array knownM = (Array)(await InvokeGenericTaskAsObjectAsync(scanKnownAsync, engine))!;
+            if (!knownM.Cast<object>().Any(k => (uint)k.GetType().GetProperty("Did")!.GetValue(k)! == trainedHealSpellDid))
+                throw new Exception("Scenario M: ScanKnownSpellsAsync did not harvest trained spells from ICharacter.Properties when GetSpellbooks() was empty");
+
+            // Non-Harmful Only filter keeps Harm (IsHarmful==1, healing-relevant) while hiding Fireball (IsHarmful==1, offensive)!
+            MethodInfo filterAbilitiesMethod = engineType.GetMethod("FilterBuildAbilities", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)!;
+            Array filteredNonHarm = (Array)filterAbilitiesMethod.Invoke(null, new object?[] { scannedM, "", 0, true })!;
+            var filteredNames = filteredNonHarm.Cast<object>().Select(e => (string)e.GetType().GetProperty("Name")!.GetValue(e)!).ToList();
+            if (!filteredNames.Contains("Harm") || filteredNames.Contains("Fireball"))
+                throw new Exception($"Scenario M: Non-Harmful filter must KEEP Harm and HIDE Fireball (got Harm={filteredNames.Contains("Harm")}, Fireball={filteredNames.Contains("Fireball")})");
+
+            // (M2) ResolveEntryDisplayName for bare manual hotbar entry (empty Name) returns "Curative Admixture: Heal (B4:S1)"!
+            object bareBar4Slot1 = Activator.CreateInstance(scrollQcEntryType, 4, 1, 0u, "", 0.0, true)!;
+            string liveDisplayName = (string)engineType.GetMethod("ResolveEntryDisplayName", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!.Invoke(engine, new[] { bareBar4Slot1 })!;
+            if (liveDisplayName != "Curative Admixture: Heal (B4:S1)")
+                throw new Exception($"Scenario M: ResolveEntryDisplayName expected 'Curative Admixture: Heal (B4:S1)', got '{liveDisplayName}'");
+
+            // (M3) Res Scroll equip+cast follow-up without premature raise lockout!
+            engineType.GetProperty("FollowUpEquipCastDelayMs", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!.SetValue(engine, 30);
+            object resScrollEntry = Activator.CreateInstance(scrollQcEntryType, 6, 1, 0u, "Scroll of Raise Dead", 0.0, true)!;
+            Array raiseArr = Array.CreateInstance(scrollQcEntryType, 1);
+            raiseArr.SetValue(resScrollEntry, 0);
+            object resSettings = getSettingsMethod.Invoke(engine, null)!;
+            resSettings.GetType().GetProperty("QuickRaisePriority")!.SetValue(resSettings, raiseArr);
+            engineType.GetMethod("SaveSettings")!.Invoke(engine, new[] { resSettings });
+
+            mock.Wizard.HitPoints = -50;
+            mock.Wizard.MaxHitPoints = 200;
+            mock.Wizard.LifeStateValue = mock.LifeStateDead;
+            mock.Wizard.ResurrectWarded = 0;
+            mock.Wizard.Position = new Vector3(4f, 0f, 0f);
+            mock.SetPartyMembers([mock.Wizard]);
+            mock.Self.DoubleProps[resScrollTimerProp] = 0.0;
+            mock.InvokeHotbarCalls.Clear();
+            await (Task)tickOnce.Invoke(engine, null)!;
+
+            object[] resArgs = [null!];
+            bool resPress1 = (bool)engineType.GetMethod("QuickCastCriticalNow")!.Invoke(engine, resArgs)!;
+            bool lockedImmediately = (bool)engineType.GetMethod("IsRaiseLockedOut", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!.Invoke(engine, new object[] { mock.Wizard.Id })!;
+            if (!resPress1 || mock.InvokeHotbarCalls.Count != 1 || lockedImmediately)
+                throw new Exception($"Scenario M: Res Scroll press #1 must equip cleanly without premature lockout (ok={resPress1}, calls={mock.InvokeHotbarCalls.Count}, locked={lockedImmediately})");
+
+            // Wait for 30ms follow-up cast to fire cleanly!
+            for (int w = 0; w < 20 && mock.InvokeHotbarCalls.Count < 2; w++)
+                await Task.Delay(15);
+            if (mock.InvokeHotbarCalls.Count != 2 || mock.InvokeHotbarCalls[1] != (5u, 0u, mock.Wizard.Id))
+                throw new Exception($"Scenario M: Res Scroll auto follow-up did not cast cleanly after equip (calls={mock.InvokeHotbarCalls.Count})");
+
+            // Already-equipped Res Scroll guard: when Press #1 immediately triggers 0x10001EF0 server cooldown,
+            // the 30ms follow-up MUST NOT double-cast InvokeHotbar!
+            await Task.Delay(280); // let 0.25s dispatch debounce expire
+            mock.Self.DoubleProps[resScrollTimerProp] = 0.0;
+            await (Task)tickOnce.Invoke(engine, null)!;
+            mock.InvokeHotbarCalls.Clear();
+            object[] resAlreadyEqArgs = [null!];
+            bool resAlreadyEqPress1 = (bool)engineType.GetMethod("QuickCastCriticalNow")!.Invoke(engine, resAlreadyEqArgs)!;
+            mock.Self.DoubleProps[resScrollTimerProp] = mock.ServerTimestamp + 6.0; // server scroll CD triggered on press #1!
+            await Task.Delay(80);
+            if (!resAlreadyEqPress1 || mock.InvokeHotbarCalls.Count != 1)
+                throw new Exception($"Scenario M: Already-equipped Res Scroll must NOT double-cast when 0x10001EF0 is active (ok={resAlreadyEqPress1}, calls={mock.InvokeHotbarCalls.Count})");
+
+            // (M4) Per-spell Metamagics on Direct Action: owned masking + backward Bar 20 Slot 10 auto-bind + PinActionToFreeHotbarSlot!
+            mock.Self.IntProps[0x1000203Eu] = 1; // Quicken owned
+            mock.Self.IntProps[0x1000BED2u] = 1; // Accelerate owned
+            mock.Self.IntProps[0x10002043u] = 0; // Maximize NOT owned!
+            object mmDirectHeal = Activator.CreateInstance(scrollQcEntryType, 0, 0, trainedHealSpellDid, "Curative Admixture: Heal", 0.0, true)!;
+            scrollQcEntryType.GetProperty("MetamagicsOn")!.SetValue(mmDirectHeal, (ushort)0x0818); // Quicken(0x10)|Maximize(0x08)|Accelerate(0x800)
+            object negHarmEntry = Activator.CreateInstance(scrollQcEntryType, 0, 0, trainedHarmSpellDid, "Harm", 0.0, true)!;
+            object repReconEntry = Activator.CreateInstance(scrollQcEntryType, 0, 0, trainedReconstructDid, "Reconstruct", 0.0, true)!;
+            Array multiHealArr = Array.CreateInstance(scrollQcEntryType, 3);
+            multiHealArr.SetValue(mmDirectHeal, 0);
+            multiHealArr.SetValue(negHarmEntry, 1);
+            multiHealArr.SetValue(repReconEntry, 2);
+
+            object mSettings = getSettingsMethod.Invoke(engine, null)!;
+            mSettings.GetType().GetProperty("QuickHealPriority")!.SetValue(mSettings, multiHealArr);
+            engineType.GetMethod("SaveSettings")!.Invoke(engine, new[] { mSettings });
+
+            var livingAlly = new MockActor { Id = 0x0200000000000051UL, Name = "LivingAlly", HitPoints = 40, MaxHitPoints = 200, LifeStateValue = mock.LifeStateAlive, PositiveHealingMultiplier = 1f, NegativeHealingMultiplier = 0f, RepairHealingMultiplier = 0f, Position = new Vector3(5f, 0f, 0f) };
+            var undeadAlly = new MockActor { Id = 0x0200000000000052UL, Name = "UndeadLich", HitPoints = 40, MaxHitPoints = 200, LifeStateValue = mock.LifeStateAlive, PositiveHealingMultiplier = 0f, NegativeHealingMultiplier = 1f, RepairHealingMultiplier = 0f, Position = new Vector3(5f, 0f, 0f) };
+            var warforgedAlly = new MockActor { Id = 0x0200000000000053UL, Name = "Bladeforged", HitPoints = 40, MaxHitPoints = 200, LifeStateValue = mock.LifeStateAlive, PositiveHealingMultiplier = 0f, NegativeHealingMultiplier = 0f, RepairHealingMultiplier = 1f, Position = new Vector3(5f, 0f, 0f) };
+
+            mock.SetPartyMembers([livingAlly, undeadAlly, warforgedAlly]);
+            await (Task)tickOnce.Invoke(engine, null)!;
+
+            // Cast on LivingAlly -> Direct Action with metamagics auto-binds Bar 20 Slot 10 (19, 9) with ONLY owned bits (0x0810) and invokes hotbar!
+            mock.SetHotbarShortcutCalls.Clear();
+            mock.InvokeHotbarCalls.Clear();
+            mock.InvokeActionCalls.Clear();
+            Array currentMembers = (Array)engineType.GetMethod("GetMembers")!.Invoke(engine, null)!;
+            object snapLiving = currentMembers.Cast<object>().First(m => (ulong)m.GetType().GetProperty("Id")!.GetValue(m)! == livingAlly.Id);
+            object snapUndead = currentMembers.Cast<object>().First(m => (ulong)m.GetType().GetProperty("Id")!.GetValue(m)! == undeadAlly.Id);
+            object snapWarforged = currentMembers.Cast<object>().First(m => (ulong)m.GetType().GetProperty("Id")!.GetValue(m)! == warforgedAlly.Id);
+            MethodInfo qcMemberM = engineType.GetMethod("QuickCastOnMember")!;
+
+            object[] livingCallArgs = [snapLiving, null!];
+            bool livingOk = (bool)qcMemberM.Invoke(engine, livingCallArgs)!;
+            if (!livingOk
+                || mock.SetHotbarShortcutCalls.Count != 1
+                || mock.SetHotbarShortcutCalls[0] != (19u, 9u, 1u, trainedHealSpellDid, (ushort)0x0810, (ushort)0)
+                || mock.InvokeHotbarCalls.Count != 1
+                || mock.InvokeHotbarCalls[0] != (19u, 9u, livingAlly.Id))
+            {
+                throw new Exception($"Scenario M: Direct-action metamagic auto-bind failed (ok={livingOk}, setCalls={mock.SetHotbarShortcutCalls.Count}, hbCalls={mock.InvokeHotbarCalls.Count}, summary='{livingCallArgs[1]}')");
+            }
+
+            // Cast on UndeadLich -> skips Positive Heal, casts Negative Harm via InvokeAction!
+            mock.InvokeActionCalls.Clear();
+            object[] undeadCallArgs = [snapUndead, null!];
+            bool undeadOk = (bool)qcMemberM.Invoke(engine, undeadCallArgs)!;
+            if (!undeadOk || mock.InvokeActionCalls.Count != 1 || mock.InvokeActionCalls[0] != (trainedHarmSpellDid, undeadAlly.Id))
+                throw new Exception($"Scenario M: Undead ally should route to Harm (ok={undeadOk}, actions={mock.InvokeActionCalls.Count}, summary='{undeadCallArgs[1]}')");
+
+            // Cast on Bladeforged -> skips Positive Heal & Negative Harm, casts Repair Reconstruct!
+            mock.InvokeActionCalls.Clear();
+            object[] wfCallArgs = [snapWarforged, null!];
+            bool wfOk = (bool)qcMemberM.Invoke(engine, wfCallArgs)!;
+            if (!wfOk || mock.InvokeActionCalls.Count != 1 || mock.InvokeActionCalls[0] != (trainedReconstructDid, warforgedAlly.Id))
+                throw new Exception($"Scenario M: Construct ally should route to Reconstruct (ok={wfOk}, actions={mock.InvokeActionCalls.Count}, summary='{wfCallArgs[1]}')");
+
+            // SetRaidHudEnabled(false) (X close button) persists false with schema v1!
+            engineType.GetMethod("SetRaidHudEnabled")!.Invoke(engine, new object[] { false });
+            await Task.Delay(320);
+            using (var raidClosedDoc = JsonDocument.Parse(File.ReadAllText(charProfilePath)))
+            {
+                if (raidClosedDoc.RootElement.GetProperty("RaidHudEnabled").GetBoolean() != false
+                    || raidClosedDoc.RootElement.GetProperty("RaidHudDefaultSchemaVersion").GetInt32() != 1)
+                {
+                    throw new Exception("Scenario M: SetRaidHudEnabled(false) did not persist RaidHudEnabled=false + schema v1");
+                }
+            }
+            Console.WriteLine("PASS Scenario M: Raid HUD X-close persistence, live empty-name display, ICharacter spell harvest + IsHarmful heal keep + 0x0000011C Res Scroll equip+cast, per-spell Metamagics auto-bind, & Pos/Neg/Rep channel routing");
 
             // Scenario J: Logout reloads shared healers-helper.json (preventing character-profile contamination),
             //             then re-login + immediate debounced save flush on Dispose()!
@@ -1530,7 +1877,7 @@ internal static class Program
         return task.GetType().GetProperty("Result")!.GetValue(task);
     }
 
-    private sealed record MockHotbarSlot(uint Bar0, uint Slot0, uint RefDid, ulong ItemIid, uint ShortcutType);
+    private sealed record MockHotbarSlot(uint Bar0, uint Slot0, uint RefDid, ulong ItemIid, uint ShortcutType, ushort MetamagicsOn = 0, ushort MetamagicsOff = 0);
 
     private sealed class IsolatedPluginAlc : AssemblyLoadContext
     {
@@ -1573,6 +1920,7 @@ internal static class Program
         public byte LandblockY { get; set; } = 10;
         public Vector3? Position { get; set; }
         public Dictionary<uint, double> DoubleProps { get; } = new();
+        public Dictionary<uint, float> FloatProps { get; } = new();
         public Dictionary<uint, int> IntProps { get; } = new();
         public List<uint> InstanceGrantedFeatDids { get; } = new();
     }
@@ -1608,6 +1956,7 @@ internal static class Program
         public double ServerTimestamp;
         public Func<uint, uint, ulong?, bool>? InvokeHotbarReturnOverride;
         public List<(uint Bar, uint Slot, ulong? TargetId)> InvokeHotbarCalls { get; } = new();
+        public List<(uint Bar0, uint Slot0, uint ShortcutType, uint RefDid, ushort MmOn, ushort MmOff)> SetHotbarShortcutCalls { get; } = new();
         public List<(uint Did, ulong TargetId)> InvokeActionCalls { get; } = new();
         public List<uint[]> SelfUpdatePropertiesCalls { get; } = new();
         public List<string> PrintedChatLines { get; } = new();
@@ -1620,9 +1969,10 @@ internal static class Program
         public List<uint> KnownSpellDids { get; } = new();
         public List<(string Name, uint[] Selected)> DestinyTrees { get; } = new();
         public List<uint> CharacterBuildFeatDids { get; } = new();
+        public List<uint> CharacterTrainedSpellDids { get; } = new();
         public List<uint> GrsTrainedFeatDids { get; } = new();
 
-        private readonly Dictionary<uint, (string Name, Dictionary<uint, object> Props)> _weenies = new();
+        private readonly Dictionary<uint, (string Name, Dictionary<uint, object> Props, bool RawUInt32Only)> _weenies = new();
 
         public object GameDataProxy { get; }
         public object EventProviderProxy { get; }
@@ -1750,6 +2100,17 @@ internal static class Program
                         return InvokeHotbarReturnOverride is not null
                             ? InvokeHotbarReturnOverride(hbBar, hbSlot, hbTarget)
                             : true;
+                    case "SetHotbarShortcut":
+                        uint sbBar = (uint)args![0]!;
+                        uint sbSlot = (uint)args[1]!;
+                        uint sbType = (uint)args[2]!;
+                        uint sbRef = (uint)args[3]!;
+                        ushort sbOn = (ushort)args[4]!;
+                        ushort sbOff = (ushort)args[5]!;
+                        SetHotbarShortcutCalls.Add((sbBar, sbSlot, sbType, sbRef, sbOn, sbOff));
+                        HotbarSlots.RemoveAll(s => s.Bar0 == sbBar && s.Slot0 == sbSlot);
+                        HotbarSlots.Add(new MockHotbarSlot(sbBar, sbSlot, sbRef, 0UL, sbType, sbOn, sbOff));
+                        return true;
                     case "InvokeAction":
                         InvokeActionCalls.Add(((uint)args![0]!, (ulong)args[1]!));
                         return null;
@@ -1788,9 +2149,9 @@ internal static class Program
             ActiveSelf = actor;
         }
 
-        public void RegisterWeenie(uint did, string name, Dictionary<uint, object> props)
+        public void RegisterWeenie(uint did, string name, Dictionary<uint, object> props, bool rawUInt32Only = false)
         {
-            _weenies[did] = (name, props);
+            _weenies[did] = (name, props, rawUInt32Only);
         }
 
         public async Task RaiseHotbarUsageAsync(uint bar0, uint slot0, uint refDid, ulong itemIid = 0, uint shortcutType = 1)
@@ -1808,6 +2169,8 @@ internal static class Program
                 "get_ReferenceDid" => slot.RefDid,
                 "get_ItemIid" => slot.ItemIid,
                 "get_ShortcutType" => slot.ShortcutType,
+                "get_MetamagicsOn" => slot.MetamagicsOn,
+                "get_MetamagicsOff" => slot.MetamagicsOff,
                 _ => DefaultFor(m.ReturnType)
             });
 
@@ -1865,6 +2228,7 @@ internal static class Program
             Type u32PropType = Sdk.GetType("VoK.Sdk.Properties.IUInt32Property")!;
             Type i32PropType = Sdk.GetType("VoK.Sdk.Properties.IInt32Property")!;
             Type dblPropType = Sdk.GetType("VoK.Sdk.Properties.IDoubleProperty")!;
+            Type sipPropType = Sdk.GetType("VoK.Sdk.Properties.IStringInfoProperty")!;
             Type iPropType = Sdk.GetType("VoK.Sdk.Properties.IProperty")!;
 
             object? MakeProp(uint pid, object val) => val switch
@@ -1890,6 +2254,13 @@ internal static class Program
                     "get_Value" => dv,
                     _ => DefaultFor(pm.ReturnType)
                 }),
+                string sv => CreateProxy(sipPropType, (pm, _) => pm.Name switch
+                {
+                    "get_PropertyId" => pid,
+                    "get_Text" => sv,
+                    "get_Value" => sv,
+                    _ => DefaultFor(pm.ReturnType)
+                }),
                 bool bv => CreateProxy(iPropType, (pm, _) => pm.Name switch
                 {
                     "get_PropertyId" => pid,
@@ -1912,10 +2283,11 @@ internal static class Program
                     bool found = entry.Props.TryGetValue(pid, out object? val);
                     return cm.Name switch
                     {
-                        "GetPropertyIdProperty" => found && val is uint uv ? MakeProp(pid, uv) : null,
-                        "GetUInt32PropertyValue" => found && val is uint uv ? (uint?)uv : null,
+                        "GetPropertyIdProperty" => !entry.RawUInt32Only && found && val is uint uv ? MakeProp(pid, uv) : null,
+                        "GetUInt32PropertyValue" => !entry.RawUInt32Only && found && val is uint uv ? (uint?)uv : null,
                         "GetInt32PropertyValue" => found && val is int iv ? (int?)iv : null,
                         "GetDoublePropertyValue" => found && val is double dv ? (double?)dv : null,
+                        "GetStringInfoProperty" => found && val is string sv ? MakeProp(pid, sv) : null,
                         "GetProperty" => found && val is not null ? MakeProp(pid, val) : null,
                         _ => DefaultFor(cm.ReturnType)
                     };
@@ -1980,6 +2352,30 @@ internal static class Program
                     _ => DefaultFor(am.ReturnType)
                 });
                 addItem.Invoke(rootList, new[] { advFeatArrProp });
+            }
+
+            if (CharacterTrainedSpellDids.Count > 0)
+            {
+                var spellArrList = Activator.CreateInstance(featItemListType)!;
+                foreach (uint spDid in CharacterTrainedSpellDids)
+                {
+                    uint captured = spDid;
+                    object spItem = CreateProxy(u32PropType, (pm, _) => pm.Name switch
+                    {
+                        "get_PropertyId" => 0x100012E8u,
+                        "get_UInt32Value" => (uint?)captured,
+                        "get_Value" => captured,
+                        _ => DefaultFor(pm.ReturnType)
+                    });
+                    addItem.Invoke(spellArrList, new[] { spItem });
+                }
+                object advSpellArrProp = CreateProxy(arrPropType, (am, _) => am.Name switch
+                {
+                    "get_PropertyId" => 0x10001529u,
+                    "get_Properties" => spellArrList,
+                    _ => DefaultFor(am.ReturnType)
+                });
+                addItem.Invoke(rootList, new[] { advSpellArrProp });
             }
 
             object charProps = CreateProxy(propCollType, (cm, _) => cm.Name switch
@@ -2192,6 +2588,16 @@ internal static class Program
                         "get_PropertyId" => id,
                         "get_DoubleValue" => (double?)dv,
                         "get_Value" => dv,
+                        _ => DefaultFor(pm.ReturnType)
+                    });
+                }
+                if (actor.FloatProps.TryGetValue(id, out float fv))
+                {
+                    return CreateProxy(floatPropType, (pm, _) => pm.Name switch
+                    {
+                        "get_PropertyId" => id,
+                        "get_FloatValue" => (float?)fv,
+                        "get_Value" => fv,
                         _ => DefaultFor(pm.ReturnType)
                     });
                 }

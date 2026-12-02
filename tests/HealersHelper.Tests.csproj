@@ -20,5 +20,6 @@
     <Compile Include="../src/HealerState.cs" Link="HealerState.cs" />
     <Compile Include="../src/BannerPresentation.cs" Link="BannerPresentation.cs" />
     <Compile Include="../src/StatusHudPresentation.cs" Link="StatusHudPresentation.cs" />
+    <Compile Include="../src/DynamicTextFitter.cs" Link="DynamicTextFitter.cs" />
   </ItemGroup>
 </Project>

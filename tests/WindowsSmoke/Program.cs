@@ -594,6 +594,40 @@ internal static class Program
                 Color clearedColor = SampleCorner();
                 if (clearedColor.A != 0)
                     throw new Exception($"Hidden frame must clear surface to alpha 0, got {clearedColor}");
+
+                // Dynamic text fit: extreme long alert text at 140px must clamp within screen bounds AND
+                // changing HP digits must produce 0px width jitter!
+                Rectangle screenBounds = Screen.PrimaryScreen?.Bounds ?? new Rectangle(0, 0, 1920, 1080);
+                object longBanner1 = Activator.CreateInstance(
+                    frameType,
+                    true,
+                    "HEAL ARCHMAGEOFTHESILVERFLAMEOFTHRANETHEUNDYING (98%)",
+                    "9800/10000 HP +1250 THP • 11 low • Drag center to move • locks in 19s",
+                    140,
+                    true,
+                    unchecked((int)0xFFFFFFFF),
+                    unchecked((int)0xF0960A14),
+                    unchecked((int)0xFFFFD644))!;
+                renderMethod.Invoke(hud, new[] { longBanner1, true });
+                Size longSize1 = hud.ClientSize;
+                if (longSize1.Width > screenBounds.Width - 24 || longSize1.Height > screenBounds.Height - 24)
+                    throw new Exception($"BannerHudWindow overflowed screen bounds: {longSize1} vs screen {screenBounds.Size}");
+
+                object longBanner2 = Activator.CreateInstance(
+                    frameType,
+                    true,
+                    "HEAL ARCHMAGEOFTHESILVERFLAMEOFTHRANETHEUNDYING (11%)",
+                    "1111/10000 HP +1111 THP • 11 low • Drag center to move • locks in 11s",
+                    140,
+                    true,
+                    unchecked((int)0xFFFFFFFF),
+                    unchecked((int)0xF0960A14),
+                    unchecked((int)0xFFFFD644))!;
+                renderMethod.Invoke(hud, new[] { longBanner2, false });
+                if (hud.ClientSize.Width != longSize1.Width)
+                    throw new Exception($"BannerHudWindow width jittered on digit change: {longSize1.Width} -> {hud.ClientSize.Width}");
+
+                renderMethod.Invoke(hud, new[] { frameHidden, false });
             }
             finally
             {
@@ -649,6 +683,34 @@ internal static class Program
                 statusRender.Invoke(statusHud, new[] { offStatusFrame, false });
                 if (statusHud.ClientSize.Width >= partySize.Width)
                     throw new Exception($"HEALER  OFF should be narrower than PARTY status ({statusHud.ClientSize} vs {partySize})");
+
+                // Dynamic text fit on StatusHudWindow: extreme long focus name at 48px clamps to screen bounds
+                // and ticking edit countdown digits produce 0px width jitter.
+                Rectangle statusScreen = Screen.PrimaryScreen?.Bounds ?? new Rectangle(0, 0, 1920, 1080);
+                object longStatus1 = Activator.CreateInstance(
+                    statusFrameType,
+                    true,
+                    "HEALER  FOCUS: ARCHMAGEOFTHESILVERFLAMEOFTHRANETHEUNDYING <=50%  •  SAVED 98 (Sovereign Host)",
+                    48,
+                    unchecked((int)0xFF7AD7FF),
+                    true,
+                    "Drag status • locks in 19s")!;
+                statusRender.Invoke(statusHud, new[] { longStatus1, true });
+                Size longStatusSize1 = statusHud.ClientSize;
+                if (longStatusSize1.Width > statusScreen.Width - 16)
+                    throw new Exception($"StatusHudWindow overflowed screen width: {longStatusSize1} vs {statusScreen.Size}");
+
+                object longStatus2 = Activator.CreateInstance(
+                    statusFrameType,
+                    true,
+                    "HEALER  FOCUS: ARCHMAGEOFTHESILVERFLAMEOFTHRANETHEUNDYING <=11%  •  SAVED 11 (Sovereign Host)",
+                    48,
+                    unchecked((int)0xFF7AD7FF),
+                    true,
+                    "Drag status • locks in 11s")!;
+                statusRender.Invoke(statusHud, new[] { longStatus2, false });
+                if (statusHud.ClientSize.Width != longStatusSize1.Width)
+                    throw new Exception($"StatusHudWindow width jittered on digit change: {longStatusSize1.Width} -> {statusHud.ClientSize.Width}");
             }
             finally
             {

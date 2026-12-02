@@ -121,6 +121,13 @@ internal sealed class Dh5HealersHelperUi : IDisposable
     private Vector2 _appliedRaidWinPos;
 
     private string? _lastCharacterKey;
+    private readonly DynamicTextFitter _textFitter = new();
+    private BannerSeverity _lastBannerRenderedSeverity = BannerSeverity.None;
+    private int _lastBannerRenderedFontSize = -1;
+    private bool _lastBannerRenderedEditing;
+    private int _lastStatusRenderedColorArgb;
+    private int _lastStatusRenderedFontSize = -1;
+    private bool _lastStatusRenderedShowDragBox;
     private bool _disposed;
 
     public Dh5HealersHelperUi(Dh5Plugin plugin, Dh5HealerEngine engine)
@@ -292,6 +299,10 @@ internal sealed class Dh5HealersHelperUi : IDisposable
                 _bannerPreviewActive = false;
             }
             _bannerDragMode = BannerEditDragMode.None;
+            _textFitter.ResetWidth("banner");
+            _lastBannerRenderedSeverity = BannerSeverity.None;
+            _lastBannerRenderedFontSize = -1;
+            _lastBannerRenderedEditing = false;
             return;
         }
 
@@ -301,17 +312,17 @@ internal sealed class Dh5HealersHelperUi : IDisposable
         if (vpSize.X <= 1f || vpSize.Y <= 1f)
             return;
 
-        float fontSize = Math.Clamp(frame.FontSizePixels, BannerPresentation.MinFontSizePixels, BannerPresentation.MaxFontSizePixels);
-        float scale = fontSize / 56f;
-        float subFontSize = Math.Clamp((float)Math.Round(fontSize * 0.42f), 12f, 58f);
+        float baseFontSize = Math.Clamp(frame.FontSizePixels, BannerPresentation.MinFontSizePixels, BannerPresentation.MaxFontSizePixels);
+        float scale = baseFontSize / 56f;
+        float baseSubFontSize = Math.Clamp((float)Math.Round(baseFontSize * 0.42f), 12f, 58f);
         ImFontPtr font = ImGui.GetFont();
 
         string primary = string.IsNullOrWhiteSpace(frame.PrimaryText) ? " " : frame.PrimaryText;
         string secondary = frame.SecondaryText ?? "";
         bool hasSecondary = !string.IsNullOrWhiteSpace(secondary);
 
-        Vector2 primarySize = MeasureText(font, fontSize, primary);
-        Vector2 secondarySize = hasSecondary ? MeasureText(font, subFontSize, secondary) : Vector2.Zero;
+        Vector2 canonPrimarySize = MeasureText(font, baseFontSize, DynamicTextFitter.CanonicalizeDigits(primary));
+        Vector2 canonSecondarySize = hasSecondary ? MeasureText(font, baseSubFontSize, DynamicTextFitter.CanonicalizeDigits(secondary)) : Vector2.Zero;
 
         float padX = Math.Clamp(28f * scale, 12f, 64f);
         float padY = Math.Clamp(16f * scale, 8f, 40f);
@@ -321,9 +332,63 @@ internal sealed class Dh5HealersHelperUi : IDisposable
         float barHeight = hasHpBar ? Math.Clamp(7f * scale, 4f, 12f) : 0f;
         float barGap = hasHpBar ? Math.Clamp(6f * scale, 3f, 12f) : 0f;
 
-        float minWidth = Math.Clamp(420f * scale, 180f, 960f);
-        float width = Math.Max(minWidth, Math.Max(primarySize.X, secondarySize.X) + (padX * 2f));
-        float height = primarySize.Y + (padY * 2f) + (hasSecondary ? secondarySize.Y + lineGap : 0f) + (hasHpBar ? barHeight + barGap : 0f);
+        float maxBannerW = Math.Max(180f, vpSize.X - 24f);
+        float maxBannerH = Math.Max(64f, vpSize.Y - 24f);
+        float minWidth = Math.Min(Math.Clamp(420f * scale, 180f, 960f), maxBannerW);
+        float computedIdealW = Math.Max(minWidth, Math.Max(canonPrimarySize.X, canonSecondarySize.X) + (padX * 2f));
+        float clampedIdealW = Math.Min(computedIdealW, maxBannerW);
+
+        bool resetBannerRatchet = view.Severity != _lastBannerRenderedSeverity
+            || frame.FontSizePixels != _lastBannerRenderedFontSize
+            || editing != _lastBannerRenderedEditing;
+        float width = Math.Min(
+            maxBannerW,
+            _textFitter.SmoothWidth(
+                "banner",
+                clampedIdealW,
+                now,
+                shrinkDeltaThreshold: 16f,
+                shrinkHoldSeconds: 1.2,
+                forceReset: resetBannerRatchet));
+        _lastBannerRenderedSeverity = view.Severity;
+        _lastBannerRenderedFontSize = frame.FontSizePixels;
+        _lastBannerRenderedEditing = editing;
+
+        (float Width, float Height) MeasureForFit(string s, float px)
+        {
+            Vector2 sz = MeasureText(font, px, s);
+            return (sz.X, sz.Y);
+        }
+
+        float innerAvailW = Math.Max(32f, width - (padX * 2f));
+        float hpReserve = hasHpBar ? barHeight + barGap : 0f;
+        float availPrimaryH = Math.Max(16f, maxBannerH - (padY * 2f) - hpReserve - (hasSecondary ? lineGap + 12f : 0f));
+        FittedTextResult fittedPrimary = _textFitter.Fit(
+            "banner.primary",
+            primary,
+            baseFontSize,
+            innerAvailW,
+            availPrimaryH,
+            MeasureForFit);
+
+        FittedTextResult fittedSecondary = default;
+        if (hasSecondary)
+        {
+            float availSecondaryH = Math.Max(12f, maxBannerH - (padY * 2f) - hpReserve - fittedPrimary.MeasuredHeight - lineGap);
+            fittedSecondary = _textFitter.Fit(
+                "banner.secondary",
+                secondary,
+                baseSubFontSize,
+                innerAvailW,
+                availSecondaryH,
+                MeasureForFit);
+        }
+
+        float height = Math.Min(
+            maxBannerH,
+            fittedPrimary.MeasuredHeight + (padY * 2f)
+            + (hasSecondary ? fittedSecondary.MeasuredHeight + lineGap : 0f)
+            + hpReserve);
 
         double effectiveHudX = _bannerPreviewActive ? _bannerPreviewHudX : settings.HudX;
         double effectiveHudY = _bannerPreviewActive ? _bannerPreviewHudY : settings.HudY;
@@ -350,13 +415,25 @@ internal sealed class Dh5HealersHelperUi : IDisposable
         dl.AddRectFilled(topLeft, bottomRight, bgCol, 6f);
         dl.AddRect(topLeft, bottomRight, borderCol, 6f, borderThickness);
 
-        Vector2 primaryPos = new(topLeft.X + ((width - primarySize.X) * 0.5f), topLeft.Y + padY);
-        DrawOutlinedText(dl, font, fontSize, primaryPos, textCol, shadowCol, primary);
-
-        if (hasSecondary)
+        Vector2 clipMin = new(topLeft.X + borderThickness + 2f, topLeft.Y + borderThickness + 1f);
+        Vector2 clipMax = new(
+            Math.Max(clipMin.X + 1f, bottomRight.X - borderThickness - 2f),
+            Math.Max(clipMin.Y + 1f, bottomRight.Y - borderThickness - 1f));
+        dl.PushClipRect(clipMin, clipMax, true);
+        try
         {
-            Vector2 subPos = new(topLeft.X + ((width - secondarySize.X) * 0.5f), primaryPos.Y + primarySize.Y + lineGap);
-            DrawOutlinedText(dl, font, subFontSize, subPos, textCol, shadowCol, secondary);
+            Vector2 primaryPos = new(topLeft.X + ((width - fittedPrimary.MeasuredWidth) * 0.5f), topLeft.Y + padY);
+            DrawOutlinedText(dl, font, fittedPrimary.FontSize, primaryPos, textCol, shadowCol, fittedPrimary.Text);
+
+            if (hasSecondary)
+            {
+                Vector2 subPos = new(topLeft.X + ((width - fittedSecondary.MeasuredWidth) * 0.5f), primaryPos.Y + fittedPrimary.MeasuredHeight + lineGap);
+                DrawOutlinedText(dl, font, fittedSecondary.FontSize, subPos, textCol, shadowCol, fittedSecondary.Text);
+            }
+        }
+        finally
+        {
+            dl.PopClipRect();
         }
 
         if (hasHpBar)
@@ -534,6 +611,10 @@ internal sealed class Dh5HealersHelperUi : IDisposable
                 _statusPreviewActive = false;
             }
             _statusDragging = false;
+            _textFitter.ResetWidth("status");
+            _lastStatusRenderedFontSize = -1;
+            _lastStatusRenderedColorArgb = 0;
+            _lastStatusRenderedShowDragBox = false;
             return;
         }
 
@@ -544,16 +625,69 @@ internal sealed class Dh5HealersHelperUi : IDisposable
             return;
 
         ImFontPtr font = ImGui.GetFont();
-        float fontSize = Math.Clamp(frame.FontSizePixels, StatusHudPresentation.MinFontSizePixels, StatusHudPresentation.MaxFontSizePixels);
-        Vector2 textSize = MeasureText(font, fontSize, frame.Text);
+        float baseFontSize = Math.Clamp(frame.FontSizePixels, StatusHudPresentation.MinFontSizePixels, StatusHudPresentation.MaxFontSizePixels);
+        string statusText = string.IsNullOrWhiteSpace(frame.Text) ? " " : frame.Text;
         bool hasHint = frame.ShowDragBox && !string.IsNullOrWhiteSpace(frame.DragHint);
-        Vector2 hintSize = hasHint ? MeasureText(font, 11f, frame.DragHint) : Vector2.Zero;
+
+        Vector2 canonTextSize = MeasureText(font, baseFontSize, DynamicTextFitter.CanonicalizeDigits(statusText));
+        Vector2 canonHintSize = hasHint ? MeasureText(font, 11f, DynamicTextFitter.CanonicalizeDigits(frame.DragHint)) : Vector2.Zero;
 
         const float padX = 10f;
         const float padY = 4f;
         const float hintGap = 3f;
-        float width = Math.Max(64f, Math.Max(textSize.X, hintSize.X) + (padX * 2f));
-        float height = textSize.Y + (padY * 2f) + (hasHint ? hintSize.Y + hintGap : 0f);
+        float maxStatusW = Math.Max(64f, vpSize.X - 16f);
+        float maxStatusH = Math.Max(24f, vpSize.Y - 16f);
+        float computedIdealW = Math.Max(64f, Math.Max(canonTextSize.X, canonHintSize.X) + (padX * 2f));
+        float clampedIdealW = Math.Min(computedIdealW, maxStatusW);
+
+        bool resetStatusRatchet = frame.TextColorArgb != _lastStatusRenderedColorArgb
+            || frame.FontSizePixels != _lastStatusRenderedFontSize
+            || frame.ShowDragBox != _lastStatusRenderedShowDragBox;
+        float width = Math.Min(
+            maxStatusW,
+            _textFitter.SmoothWidth(
+                "status",
+                clampedIdealW,
+                now,
+                shrinkDeltaThreshold: 16f,
+                shrinkHoldSeconds: 1.2,
+                forceReset: resetStatusRatchet));
+        _lastStatusRenderedColorArgb = frame.TextColorArgb;
+        _lastStatusRenderedFontSize = frame.FontSizePixels;
+        _lastStatusRenderedShowDragBox = frame.ShowDragBox;
+
+        (float Width, float Height) MeasureForFit(string s, float px)
+        {
+            Vector2 sz = MeasureText(font, px, s);
+            return (sz.X, sz.Y);
+        }
+
+        float innerAvailW = Math.Max(32f, width - (padX * 2f));
+        float availTextH = Math.Max(10f, maxStatusH - (padY * 2f) - (hasHint ? 11f + hintGap : 0f));
+        FittedTextResult fittedText = _textFitter.Fit(
+            "status.text",
+            statusText,
+            baseFontSize,
+            innerAvailW,
+            availTextH,
+            MeasureForFit);
+
+        FittedTextResult fittedHint = default;
+        if (hasHint)
+        {
+            float availHintH = Math.Max(9f, maxStatusH - (padY * 2f) - fittedText.MeasuredHeight - hintGap);
+            fittedHint = _textFitter.Fit(
+                "status.hint",
+                frame.DragHint,
+                11f,
+                innerAvailW,
+                availHintH,
+                MeasureForFit);
+        }
+
+        float height = Math.Min(
+            maxStatusH,
+            fittedText.MeasuredHeight + (padY * 2f) + (hasHint ? fittedHint.MeasuredHeight + hintGap : 0f));
 
         double effectiveStatusX = _statusPreviewActive ? _statusPreviewX : settings.StatusHudX;
         double effectiveStatusY = _statusPreviewActive ? _statusPreviewY : settings.StatusHudY;
@@ -579,13 +713,30 @@ internal sealed class Dh5HealersHelperUi : IDisposable
             dl.AddRect(topLeft, bottomRight, ArgbToImU32(_activePalette.PrimaryArgb), 4f, 1.5f);
         }
 
-        Vector2 textPos = new(topLeft.X + ((width - textSize.X) * 0.5f), topLeft.Y + padY);
-        DrawOutlinedText(dl, font, fontSize, textPos, ArgbToImU32(frame.TextColorArgb), ArgbToImU32(unchecked((int)0xE0000000)), frame.Text);
-
-        if (hasHint)
+        bool applyClip = frame.ShowDragBox || fittedText.Truncated || (hasHint && fittedHint.Truncated);
+        if (applyClip)
         {
-            Vector2 hintPos = new(topLeft.X + ((width - hintSize.X) * 0.5f), textPos.Y + textSize.Y + hintGap);
-            dl.AddText(font, 11f, hintPos, ArgbToImU32(unchecked((int)0xFFDCE8F8)), frame.DragHint);
+            Vector2 clipMin = frame.ShowDragBox ? new Vector2(topLeft.X + 2f, topLeft.Y + 1f) : topLeft;
+            Vector2 clipMax = frame.ShowDragBox
+                ? new Vector2(Math.Max(clipMin.X + 1f, bottomRight.X - 2f), Math.Max(clipMin.Y + 1f, bottomRight.Y - 1f))
+                : bottomRight;
+            dl.PushClipRect(clipMin, clipMax, true);
+        }
+        try
+        {
+            Vector2 textPos = new(topLeft.X + ((width - fittedText.MeasuredWidth) * 0.5f), topLeft.Y + padY);
+            DrawOutlinedText(dl, font, fittedText.FontSize, textPos, ArgbToImU32(frame.TextColorArgb), ArgbToImU32(unchecked((int)0xE0000000)), fittedText.Text);
+
+            if (hasHint)
+            {
+                Vector2 hintPos = new(topLeft.X + ((width - fittedHint.MeasuredWidth) * 0.5f), textPos.Y + fittedText.MeasuredHeight + hintGap);
+                dl.AddText(font, fittedHint.FontSize, hintPos, ArgbToImU32(unchecked((int)0xFFDCE8F8)), fittedHint.Text);
+            }
+        }
+        finally
+        {
+            if (applyClip)
+                dl.PopClipRect();
         }
 
         if (editing)
@@ -647,7 +798,8 @@ internal sealed class Dh5HealersHelperUi : IDisposable
         var sorted = HealerState.SortForTriage(
             rawMembers,
             settings,
-            m => _engine.IsPlayerMuted(m.Id, m.Name));
+            m => _engine.IsPlayerMuted(m.Id, m.Name),
+            m => _engine.CanHealMemberWithConfiguredChain(m));
 
         var viewport = ImGui.GetMainViewport();
         Vector2 vpPos = viewport.Pos;
@@ -656,11 +808,22 @@ internal sealed class Dh5HealersHelperUi : IDisposable
             return;
 
         bool twoCols = sorted.Length > 6;
-        float rowHeight = 32f; // Strictly >= 28px WCAG 2.5.8 target size
-        float cardWidth = twoCols ? 216f : 250f;
+        var style = ImGui.GetStyle();
+        float uiScale = Math.Clamp(ImGui.GetFontSize() / 13f, 1.0f, 1.65f);
+        float rowHeight = MathF.Ceiling(Math.Max(32f, 32f * uiScale)); // Strictly >= 28px WCAG 2.5.8 target size
+        float colGap = MathF.Ceiling(6f * uiScale);
+        float chromeW = (style.WindowPadding.X * 2f) + (twoCols ? colGap : 0f) + 4f;
+        float maxPanelW = Math.Max(180f, vpSize.X - 16f);
+        float desiredCardW = (twoCols ? 216f : 250f) * uiScale;
+        float maxCardW = Math.Max(110f, twoCols ? (maxPanelW - chromeW) * 0.5f : (maxPanelW - chromeW));
+        float cardWidth = MathF.Floor(Math.Min(desiredCardW, maxCardW));
         int rows = twoCols ? (sorted.Length + 1) / 2 : Math.Max(1, sorted.Length);
-        float panelWidth = (twoCols ? (cardWidth * 2f) + 18f : cardWidth + 14f);
-        float panelHeight = 30f + (rows * (rowHeight + 4f)) + 8f;
+        float panelWidth = Math.Min(maxPanelW, (twoCols ? (cardWidth * 2f) : cardWidth) + chromeW);
+        float titleBarH = Math.Max(24f, ImGui.GetFrameHeight());
+        float rowGap = Math.Max(4f, style.ItemSpacing.Y);
+        float panelHeight = Math.Min(
+            Math.Max(80f, vpSize.Y - 16f),
+            titleBarH + (style.WindowPadding.Y * 2f) + (rows * rowHeight) + (Math.Max(0, rows - 1) * rowGap) + 6f);
 
         var computed = BannerPresentation.ComputePosition(
             (int)vpPos.X,
@@ -702,9 +865,10 @@ internal sealed class Dh5HealersHelperUi : IDisposable
                 ? $"Triage Raid ({sorted.Length})###HH_RaidHud"
                 : $"Triage Party ({sorted.Length})###HH_RaidHud";
 
+            bool raidOpen = true;
             try
             {
-                if (ImGui.Begin(title, flags))
+                if (ImGui.Begin(title, ref raidOpen, flags))
                 {
                     Vector2 curPos = ImGui.GetWindowPos();
                     bool actuallyMoved = Math.Abs(curPos.X - _appliedRaidWinPos.X) > 1.0f
@@ -733,7 +897,7 @@ internal sealed class Dh5HealersHelperUi : IDisposable
                         for (int i = 0; i < sorted.Length; i++)
                         {
                             if (twoCols && (i % 2 == 1))
-                                ImGui.SameLine(0f, 6f);
+                                ImGui.SameLine(0f, colGap);
 
                             ImGui.PushID(i);
                             try
@@ -751,6 +915,13 @@ internal sealed class Dh5HealersHelperUi : IDisposable
             finally
             {
                 ImGui.End();
+            }
+
+            if (!raidOpen)
+            {
+                _engine.SetRaidHudEnabled(false);
+                if (!_raidHudDirty)
+                    _draft.RaidHudEnabled = false;
             }
         }
         finally
@@ -770,9 +941,10 @@ internal sealed class Dh5HealersHelperUi : IDisposable
         bool muted = _engine.IsPlayerMuted(member.Id, member.Name);
         bool raiseLockedOut = member.IsTrulyDead && _engine.IsRaiseLockedOut(member.Id);
         bool warded = member.IsTrulyDead && member.IsRaiseWarded;
-        bool healBlocked = !member.IsTrulyDead && member.IsHealBlocked;
+        bool healBlocked = !member.IsTrulyDead && !_engine.CanHealMemberWithConfiguredChain(member);
         bool outOfRange = member.IsOutOfRange;
-        bool nonActionable = muted || !member.Connected || !member.IsActionableTarget || raiseLockedOut;
+        bool actionable = member.Connected && !outOfRange && (member.IsTrulyDead ? (!warded && !raiseLockedOut) : !healBlocked);
+        bool nonActionable = muted || !actionable;
         bool low = !nonActionable && !member.IsDeadOrDown && !member.IsTrulyDead
             && member.MaxHitPoints > 0 && member.EffectivePercent(settings.IncludeTempHpInThreshold) <= settings.HpThresholdPercent;
 
@@ -785,7 +957,7 @@ internal sealed class Dh5HealersHelperUi : IDisposable
         // Click-to-cast / select / mute interaction (zero target loss on Left-Click!)
         if (ImGui.IsItemClicked(ImGuiMouseButton.Left))
         {
-            if (!_engine.QuickCastOnMember(member, out _) && member.IsActionableTarget && !raiseLockedOut)
+            if (!_engine.QuickCastOnMember(member, out _) && actionable)
             {
                 _engine.SelectMember(member);
             }
@@ -878,8 +1050,7 @@ internal sealed class Dh5HealersHelperUi : IDisposable
             : low ? "[v LOW] "
             : "";
 
-        string displayName = member.Name.Length > 12 ? member.Name[..12] : member.Name;
-        string leftLabel = $"{badge}{displayName}";
+        string leftLabel = $"{badge}{member.Name}";
         string rightLabel = warded ? "WARDED"
             : raiseLockedOut ? "RAISING"
             : outOfRange ? "OUT OF RANGE"
@@ -891,10 +1062,56 @@ internal sealed class Dh5HealersHelperUi : IDisposable
 
         uint labelCol = nonActionable ? ImGui.ColorConvertFloat4ToU32(TextMuted) : ImGui.ColorConvertFloat4ToU32(TextPrimary);
         ImFontPtr font = ImGui.GetFont();
-        Vector2 rightSize = MeasureText(font, 13f, rightLabel);
+        float rowPadX = 7f;
+        float innerRowW = Math.Max(40f, width - (rowPadX * 2f));
+        float centerAreaH = Math.Max(12f, barBottom - topLeft.Y);
+        float availTextH = Math.Max(10f, centerAreaH - 4f);
+        float baseRowFontPx = Math.Clamp(ImGui.GetFontSize(), 13f, 21f);
+        string slotBaseKey = string.Create(CultureInfo.InvariantCulture, $"triage.{member.Id}");
 
-        dl.AddText(font, 13f, new Vector2(topLeft.X + 7f, topLeft.Y + 7f), labelCol, leftLabel);
-        dl.AddText(font, 13f, new Vector2(bottomRight.X - rightSize.X - 7f, topLeft.Y + 7f), labelCol, rightLabel);
+        (float Width, float Height) MeasureForFit(string s, float px)
+        {
+            Vector2 sz = MeasureText(font, px, s);
+            return (sz.X, sz.Y);
+        }
+
+        // Fit right-aligned status / HP readout first (capped at 44% of inner row width via canonical-digit fit),
+        // then allocate all remaining space to the full badge + player name (no arbitrary 12-char chop).
+        float rightMaxW = Math.Max(24f, innerRowW * 0.44f);
+        FittedTextResult fittedRight = _textFitter.Fit(
+            slotBaseKey + ".r",
+            rightLabel,
+            baseRowFontPx,
+            rightMaxW,
+            availTextH,
+            MeasureForFit);
+
+        float leftAvailW = Math.Max(20f, innerRowW - fittedRight.MeasuredWidth - 8f);
+        FittedTextResult fittedLeft = _textFitter.Fit(
+            slotBaseKey + ".l",
+            leftLabel,
+            baseRowFontPx,
+            leftAvailW,
+            availTextH,
+            MeasureForFit);
+
+        float leftY = topLeft.Y + Math.Max(1f, (centerAreaH - fittedLeft.MeasuredHeight) * 0.5f);
+        float rightY = topLeft.Y + Math.Max(1f, (centerAreaH - fittedRight.MeasuredHeight) * 0.5f);
+
+        Vector2 rowClipMin = topLeft + new Vector2(3f, 1f);
+        Vector2 rowClipMax = new(
+            Math.Max(rowClipMin.X + 1f, bottomRight.X - 3f),
+            Math.Max(rowClipMin.Y + 1f, bottomRight.Y - 1f));
+        dl.PushClipRect(rowClipMin, rowClipMax, true);
+        try
+        {
+            dl.AddText(font, fittedLeft.FontSize, new Vector2(topLeft.X + rowPadX, leftY), labelCol, fittedLeft.Text);
+            dl.AddText(font, fittedRight.FontSize, new Vector2(bottomRight.X - fittedRight.MeasuredWidth - rowPadX, rightY), labelCol, fittedRight.Text);
+        }
+        finally
+        {
+            dl.PopClipRect();
+        }
 
         if (hovered)
         {
@@ -945,7 +1162,11 @@ internal sealed class Dh5HealersHelperUi : IDisposable
         PushEberronTheme();
         try
         {
-            ImGui.SetNextWindowSize(new Vector2(640, 560), ImGuiCond.FirstUseEver);
+            float uiScale = GetUiScale();
+            Vector2 vpSize = ImGui.GetMainViewport().Size;
+            float initW = Math.Min(640f * uiScale, Math.Max(420f, vpSize.X - 40f));
+            float initH = Math.Min(560f * uiScale, Math.Max(360f, vpSize.Y - 40f));
+            ImGui.SetNextWindowSize(new Vector2(initW, initH), ImGuiCond.FirstUseEver);
             bool visible = _plugin.WindowVisible;
             try
             {
@@ -970,57 +1191,59 @@ internal sealed class Dh5HealersHelperUi : IDisposable
                 double scanMs = _engine.LastScanDurationMs;
                 ImGui.TextColored(scanMs > 100.0 ? AmberWarn : TextMuted, string.Create(CultureInfo.InvariantCulture, $"Scan: {scanMs:0.0}ms"));
 
-                ImGui.TextColored(TextMuted, FormatGamificationSummary(live));
+                TextColoredWrapped(TextMuted, FormatGamificationSummary(live));
                 if (!string.IsNullOrWhiteSpace(view.StatusLine))
-                    ImGui.TextColored(TextPrimary, $"{view.StatusLine}  |  {view.TargetingStatus}");
+                    TextColoredWrapped(TextPrimary, $"{view.StatusLine}  |  {view.TargetingStatus}");
 
                 ImGui.Separator();
 
-                // Quick action row
-                if (ImGui.Button(live.PluginEnabled ? "Disable Plugin" : "Enable Plugin"))
+                // Quick action row (auto-wraps cleanly at high DPI / narrow windows)
+                string pluginBtnLabel = live.PluginEnabled ? "Disable Plugin" : "Enable Plugin";
+                if (ImGui.Button(pluginBtnLabel, CalcButtonSize(pluginBtnLabel)))
                 {
                     _engine.TogglePluginEnabled();
                     _draft.PluginEnabled = _engine.ReadSettingsSnapshot().PluginEnabled;
                     _pluginEnabledDirty = false;
                 }
-                ImGui.SameLine();
-                if (ImGui.Button(live.HudEnabled ? "Banner: ON" : "Banner: OFF"))
+                string bannerBtnLabel = live.HudEnabled ? "Banner: ON" : "Banner: OFF";
+                SameLineWrapIfNeeded(bannerBtnLabel);
+                if (ImGui.Button(bannerBtnLabel, CalcButtonSize(bannerBtnLabel)))
                 {
                     _engine.ToggleBannerHud();
                     _draft.HudEnabled = _engine.ReadSettingsSnapshot().HudEnabled;
                     _hudEnabledDirty = false;
                 }
-                ImGui.SameLine();
-                if (ImGui.Button("Cycle Mode"))
+                SameLineWrapIfNeeded("Cycle Mode");
+                if (ImGui.Button("Cycle Mode", CalcButtonSize("Cycle Mode")))
                 {
                     _engine.CycleMode();
                     _draft.Mode = _engine.ReadSettingsSnapshot().Mode;
                     _modeDirty = false;
                 }
-                ImGui.SameLine();
-                if (ImGui.Button("Focus Target")) _engine.FocusCurrentTarget();
-                ImGui.SameLine();
-                if (ImGui.Button("Target Critical")) _engine.TargetCriticalNow();
-                ImGui.SameLine();
-                if (ImGui.Button("Quick-Cast"))
+                SameLineWrapIfNeeded("Focus Target");
+                if (ImGui.Button("Focus Target", CalcButtonSize("Focus Target"))) _engine.FocusCurrentTarget();
+                SameLineWrapIfNeeded("Target Critical");
+                if (ImGui.Button("Target Critical", CalcButtonSize("Target Critical"))) _engine.TargetCriticalNow();
+                SameLineWrapIfNeeded("Quick-Cast");
+                if (ImGui.Button("Quick-Cast", CalcButtonSize("Quick-Cast")))
                 {
                     _engine.QuickCastCriticalNow(out string res);
                     _settingsStatus = res;
                 }
 
-                if (ImGui.Button("Preview Banner")) _previewStart = now;
-                ImGui.SameLine();
-                if (ImGui.Button("Move / Resize Banner")) _bannerEditUntil = now + EditDurationSeconds;
-                ImGui.SameLine();
-                if (ImGui.Button("Move Status")) _statusEditUntil = now + EditDurationSeconds;
-                ImGui.SameLine();
-                if (ImGui.Button("Copy Chat Card"))
+                if (ImGui.Button("Preview Banner", CalcButtonSize("Preview Banner"))) _previewStart = now;
+                SameLineWrapIfNeeded("Move / Resize Banner");
+                if (ImGui.Button("Move / Resize Banner", CalcButtonSize("Move / Resize Banner"))) _bannerEditUntil = now + EditDurationSeconds;
+                SameLineWrapIfNeeded("Move Status");
+                if (ImGui.Button("Move Status", CalcButtonSize("Move Status"))) _statusEditUntil = now + EditDurationSeconds;
+                SameLineWrapIfNeeded("Copy Chat Card");
+                if (ImGui.Button("Copy Chat Card", CalcButtonSize("Copy Chat Card")))
                 {
                     _engine.CopyChatScorecard();
                     _settingsStatus = "Copied ASCII scorecard to clipboard.";
                 }
-                ImGui.SameLine();
-                if (ImGui.Button("Reset Saved"))
+                SameLineWrapIfNeeded("Reset Saved");
+                if (ImGui.Button("Reset Saved", CalcButtonSize("Reset Saved")))
                 {
                     _engine.ResetPeopleSaved();
                     _settingsStatus = "Reset People Saved and healer records to 0.";
@@ -1066,14 +1289,14 @@ internal sealed class Dh5HealersHelperUi : IDisposable
                 }
 
                 ImGui.Separator();
-                ImGui.TextColored(SovereignGold, _settingsStatus);
+                TextColoredWrapped(SovereignGold, _settingsStatus);
 
-                if (ImGui.Button("Save Settings", new Vector2(130, 28)))
+                if (ImGui.Button("Save Settings", CalcButtonSize("Save Settings", minWidth: 110f, minHeight: 28f)))
                 {
                     SaveDraftSettings();
                 }
                 ImGui.SameLine();
-                if (ImGui.Button("Revert", new Vector2(90, 28)))
+                if (ImGui.Button("Revert", CalcButtonSize("Revert", minWidth: 80f, minHeight: 28f)))
                 {
                     _draft = _engine.GetSettings();
                     _draftRevision = _engine.SettingsRevision;
@@ -1116,7 +1339,7 @@ internal sealed class Dh5HealersHelperUi : IDisposable
         }
         ImGui.SameLine(0f, 18f);
         int modeIdx = (int)_draft.Mode;
-        ImGui.PushItemWidth(140f);
+        ImGui.PushItemWidth(ScaledItemWidth(140f));
         try
         {
             if (ImGui.Combo("Tracking Mode", ref modeIdx, ModeLabels, ModeLabels.Length))
@@ -1145,7 +1368,7 @@ internal sealed class Dh5HealersHelperUi : IDisposable
             _draftDirty = true;
         }
 
-        ImGui.PushItemWidth(160f);
+        ImGui.PushItemWidth(ScaledItemWidth(160f));
         try
         {
             int hpPct = _draft.HpThresholdPercent;
@@ -1169,7 +1392,7 @@ internal sealed class Dh5HealersHelperUi : IDisposable
                 _draftDirty = true;
             }
 
-            ImGui.PushItemWidth(160f);
+            ImGui.PushItemWidth(ScaledItemWidth(160f));
             try
             {
                 int hyst = _draft.RecoveryHysteresisPercent;
@@ -1214,7 +1437,7 @@ internal sealed class Dh5HealersHelperUi : IDisposable
         }
 
         ImGui.Separator();
-        ImGui.TextColored(SovereignGold, "Party / Raid Roster (click Mute for Pale Master undead shrouds / self-sufficient tanks):");
+        TextColoredWrapped(SovereignGold, "Party / Raid Roster (click Mute for Pale Master undead shrouds / self-sufficient tanks):");
         var mutedNames = _engine.GetMutedPlayerNames();
         if (mutedNames.Count > 0)
         {
@@ -1246,11 +1469,13 @@ internal sealed class Dh5HealersHelperUi : IDisposable
                     : string.Create(CultureInfo.InvariantCulture, $"{m.Percent:0}%");
                 string thp = m.TempHitPoints > 0 ? $" +{m.TempHitPoints} THP" : "";
                 string tags = "";
+                bool rosterHealBlocked = !m.IsTrulyDead && !_engine.CanHealMemberWithConfiguredChain(m);
+                bool rosterActionable = m.Connected && !m.IsOutOfRange && (m.IsTrulyDead ? (!m.IsRaiseWarded && !raiseLocked) : !rosterHealBlocked);
                 if (m.IsOutOfRange) tags += " [RANGE]";
-                if (!m.IsTrulyDead && m.IsHealBlocked) tags += " [NO HEAL]";
+                if (rosterHealBlocked) tags += " [NO HEAL]";
                 if (isMuted) tags += " [MUTED]";
 
-                Vector4 col = isMuted || !m.IsActionableTarget || raiseLocked ? TextMuted
+                Vector4 col = isMuted || !rosterActionable ? TextMuted
                     : m.IsTrulyDead ? SpectralViolet
                     : m.IsIncapacitated ? CrimsonAlert
                     : EmeraldHealthy;
@@ -1279,7 +1504,7 @@ internal sealed class Dh5HealersHelperUi : IDisposable
 
     private void RenderSavesTab(Settings live)
     {
-        ImGui.PushItemWidth(160f);
+        ImGui.PushItemWidth(ScaledItemWidth(160f));
         try
         {
             float saveWin = (float)_draft.SaveWindowSeconds;
@@ -1359,7 +1584,7 @@ internal sealed class Dh5HealersHelperUi : IDisposable
             _draftDirty = true;
         }
 
-        ImGui.PushItemWidth(240f);
+        ImGui.PushItemWidth(ScaledItemWidth(240f));
         try
         {
             int themeIdx = Math.Clamp((int)_draft.Theme, 0, ThemeLabels.Length - 1);
@@ -1375,7 +1600,7 @@ internal sealed class Dh5HealersHelperUi : IDisposable
             ImGui.PopItemWidth();
         }
 
-        ImGui.PushItemWidth(160f);
+        ImGui.PushItemWidth(ScaledItemWidth(160f));
         try
         {
             int fontPx = _draft.FontSizePixels;
@@ -1436,7 +1661,7 @@ internal sealed class Dh5HealersHelperUi : IDisposable
                 _draftDirty = true;
             }
 
-            ImGui.PushItemWidth(160f);
+            ImGui.PushItemWidth(ScaledItemWidth(160f));
             try
             {
                 int flashMs = _draft.FlashIntervalMs;
@@ -1484,7 +1709,7 @@ internal sealed class Dh5HealersHelperUi : IDisposable
             _draftDirty = true;
         }
 
-        ImGui.PushItemWidth(180f);
+        ImGui.PushItemWidth(ScaledItemWidth(180f));
         try
         {
             float maxRange = (float)_draft.MaxCastRangeMeters;
@@ -1505,11 +1730,11 @@ internal sealed class Dh5HealersHelperUi : IDisposable
             ImGui.PopItemWidth();
         }
 
-        ImGui.TextColored(SovereignGold, _engine.GetRaidKeymapSummary());
+        TextColoredWrapped(SovereignGold, _engine.GetRaidKeymapSummary());
 
         ImGui.Separator();
-        ImGui.TextColored(SovereignGold, "Priority Cooldown Quick-Cast Rotation (manual click / hotkey / /hh heal — never drops Boss/Tank target):");
-        ImGui.TextColored(TextMuted, "Tries #1 -> #N in order, skipping skills on server/local cooldown, 0 charges, or low SP.");
+        TextColoredWrapped(SovereignGold, "Priority Cooldown Quick-Cast Rotation (manual click / hotkey / /hh heal — never drops Boss/Tank target):");
+        TextColoredWrapped(TextMuted, "Tries #1 -> #N in order, skipping skills on server/local cooldown, 0 charges, or low SP.");
 
         Dh5HealerEngine.QuickCastReadinessSnapshot readinessSnap = _engine.GetQuickCastReadinessSnapshot();
 
@@ -1546,8 +1771,8 @@ internal sealed class Dh5HealersHelperUi : IDisposable
         ImGui.Separator();
         if (ImGui.CollapsingHeader("Legacy Single-Slot Fallback & Advanced Targeting"))
         {
-            ImGui.TextColored(TextMuted, "Used automatically when the matching Priority Rotation above is empty. Set Bar 1-20 for Hotbar mode, or Bar=0 + Spell DID for direct InvokeAction.");
-            ImGui.PushItemWidth(130f);
+            TextColoredWrapped(TextMuted, "Used automatically when the matching Priority Rotation above is empty. Set Bar 1-20 for Hotbar mode, or Bar=0 + Spell DID for direct InvokeAction.");
+            ImGui.PushItemWidth(ScaledItemWidth(130f));
             try
             {
                 int healBar = _draft.QuickHealHotbar;
@@ -1584,7 +1809,7 @@ internal sealed class Dh5HealersHelperUi : IDisposable
             }
 
             ImGui.Separator();
-            ImGui.PushItemWidth(160f);
+            ImGui.PushItemWidth(ScaledItemWidth(160f));
             try
             {
                 int methodIdx = (int)_draft.TargetingMethod;
@@ -1622,17 +1847,33 @@ internal sealed class Dh5HealersHelperUi : IDisposable
 
             ImGui.Separator();
             ImGui.TextColored(SovereignGold, "Direct Known Spell Mode (InvokeAction when Hotbar = 0):");
-            if (ImGui.Button("Scan Spellbook"))
+            if (ImGui.Button("Scan Spellbook", CalcButtonSize("Scan Spellbook")))
             {
                 _scannedSpells = _engine.ScanKnownSpells();
-                _spellScanStatus = _scannedSpells.Length > 0
-                    ? $"Found {_scannedSpells.Length} known/prepared spell(s)."
-                    : "No spells returned (log into a caster character and retry).";
+                if (_scannedSpells.Length > 0)
+                {
+                    _spellScanStatus = $"Found {_scannedSpells.Length} known/prepared spell(s).";
+                }
+                else
+                {
+                    _spellScanStatus = "Scanning spellbook & character build...";
+                    _ = _engine.ScanKnownSpellsAsync().ContinueWith(t =>
+                    {
+                        if (t.IsCompletedSuccessfully)
+                        {
+                            var found = t.Result;
+                            _scannedSpells = found;
+                            _spellScanStatus = found.Length > 0
+                                ? $"Found {found.Length} known/prepared/trained spell(s)."
+                                : "No spells returned (log into a caster character and retry).";
+                        }
+                    }, System.Threading.Tasks.TaskScheduler.Default);
+                }
             }
             ImGui.SameLine();
-            ImGui.TextColored(TextMuted, _spellScanStatus);
+            TextColoredWrapped(TextMuted, _spellScanStatus);
 
-            ImGui.PushItemWidth(160f);
+            ImGui.PushItemWidth(Math.Max(ScaledItemWidth(160f), CalcStepperIntWidth("2147483647")));
             try
             {
                 int healDid = _draft.QuickHealSpellDid;
@@ -1697,7 +1938,7 @@ internal sealed class Dh5HealersHelperUi : IDisposable
         {
             if (list.Length == 0)
             {
-                ImGui.TextColored(TextMuted, "Empty — falls back to Legacy Hotbar / Spell DID below, or add skills from the Ability Picker.");
+                TextColoredWrapped(TextMuted, "Empty — falls back to Legacy Hotbar / Spell DID below, or add skills from the Ability Picker.");
             }
             else
             {
@@ -1731,10 +1972,68 @@ internal sealed class Dh5HealersHelperUi : IDisposable
                         ImGui.TextColored(badgeCol, $"[{badgeText}]");
                         ImGui.SameLine(0f, 8f);
 
-                        ImGui.Text(entry.FormatLabel());
-                        ImGui.SameLine(0f, 10f);
+                        ImGui.Text(_engine.ResolveEntryDisplayName(entry));
+                        ImGui.SameLine(0f, 8f);
 
-                        ImGui.PushItemWidth(58f);
+                        if (!isRaise)
+                        {
+                            string chTag = HealerAbilityClassifier.FormatChannelTag(entry.Channel);
+                            if (ImGui.SmallButton($"[{chTag}]###ch_{i}"))
+                            {
+                                HealChannel nextCh = (HealChannel)(((int)entry.Channel + 1) % 5);
+                                var updated = (QuickCastEntry[])list.Clone();
+                                updated[i] = entry with { Channel = nextCh };
+                                setter(updated);
+                                list = updated;
+                                entry = updated[i];
+                                _draftDirty = true;
+                            }
+                            if (ImGui.IsItemHovered())
+                            {
+                                HealChannel effCh = HealerAbilityClassifier.ResolveEffectiveChannel(entry, _engine.ResolveEntryDisplayName(entry));
+                                ImGui.SetTooltip($"Heal Channel: {entry.Channel} (effective: {effCh})\nClick to cycle Auto / Positive / Negative (Undead) / Repair (Construct) / Universal.");
+                            }
+                            ImGui.SameLine(0f, 4f);
+                        }
+
+                        bool hasMm = (entry.MetamagicsOn | entry.MetamagicsOff) != 0;
+                        string mmText = MetamagicCatalog.FormatShortSummary(entry.MetamagicsOn, entry.MetamagicsOff);
+                        if (hasMm)
+                            ImGui.PushStyleColor(ImGuiCol.Text, SovereignGold);
+                        bool mmClicked = ImGui.SmallButton($"[{mmText}]###mm_btn_{i}");
+                        if (hasMm)
+                            ImGui.PopStyleColor();
+                        if (ImGui.IsItemHovered())
+                        {
+                            ImGui.SetTooltip("Configure per-spell Metamagics (Standard / Always On / Always Off) or pin direct actions to a hotbar slot.");
+                        }
+                        if (mmClicked)
+                        {
+                            ImGui.OpenPopup($"##mm_popup_{i}");
+                        }
+
+                        if (ImGui.BeginPopup($"##mm_popup_{i}"))
+                        {
+                            try
+                            {
+                                RenderMetamagicPopup(entry, updatedEntry =>
+                                {
+                                    var updated = (QuickCastEntry[])list.Clone();
+                                    updated[i] = updatedEntry;
+                                    setter(updated);
+                                    list = updated;
+                                    entry = updatedEntry;
+                                    _draftDirty = true;
+                                });
+                            }
+                            finally
+                            {
+                                ImGui.EndPopup();
+                            }
+                        }
+
+                        ImGui.SameLine(0f, 6f);
+                        ImGui.PushItemWidth(Math.Max(ScaledItemWidth(58f), CalcInputTextWidth("180.0")));
                         try
                         {
                             float cdSec = (float)entry.CooldownSeconds;
@@ -1799,12 +2098,13 @@ internal sealed class Dh5HealersHelperUi : IDisposable
 
             if (list.Length < Settings.MaxQuickCastPriorityEntries)
             {
-                ImGui.PushItemWidth(68f);
+                float stepperW = CalcStepperIntWidth("88");
+                ImGui.PushItemWidth(stepperW);
                 try
                 {
                     ImGui.InputInt("Bar##add_bar", ref addBar, 1, 1);
                     addBar = Math.Clamp(addBar, 1, 20);
-                    ImGui.SameLine(0f, 6f);
+                    ImGui.SameLine(0f, 8f);
                     ImGui.InputInt("Slot##add_slot", ref addSlot, 1, 1);
                     addSlot = Math.Clamp(addSlot, 1, 10);
                 }
@@ -1829,18 +2129,108 @@ internal sealed class Dh5HealersHelperUi : IDisposable
         }
     }
 
+    private void RenderMetamagicPopup(QuickCastEntry entry, Action<QuickCastEntry> onChange)
+    {
+        ImGui.TextColored(SovereignGold, $"Metamagics — {_engine.ResolveEntryDisplayName(entry)}");
+        ImGui.Separator();
+
+        ushort allowedMask = _engine.GetAllowedMetamagicMaskForEntry(entry);
+        ushort ownedMask = _engine.OwnedMetamagicMask;
+        bool ownedHydrated = _engine.OwnedMetamagicsHydrated;
+        ushort curOn = entry.MetamagicsOn;
+        ushort curOff = entry.MetamagicsOff;
+
+        for (int i = 0; i < MetamagicCatalog.All.Length; i++)
+        {
+            var desc = MetamagicCatalog.All[i];
+            ushort bit = (ushort)desc.Flag;
+            if ((allowedMask & bit) == 0)
+                continue;
+
+            int state = (curOn & bit) != 0 ? 1 : ((curOff & bit) != 0 ? 2 : 0);
+            bool owned = (!ownedHydrated && ownedMask == 0) || (ownedMask & bit) != 0;
+
+            ImGui.PushID(i);
+            try
+            {
+                ImGui.AlignTextToFramePadding();
+                ImGui.TextColored(owned ? TextPrimary : TextMuted, owned ? desc.DisplayName : $"{desc.DisplayName} (unowned)");
+                ImGui.SameLine(Math.Max(140f * GetUiScale(), ImGui.CalcTextSize("Empower Healing (unowned)").X + 12f));
+
+                if (RenderMetamagicStateButton("Std", state == 0))
+                    state = 0;
+                ImGui.SameLine(0f, 4f);
+                if (RenderMetamagicStateButton("On", state == 1))
+                    state = 1;
+                ImGui.SameLine(0f, 4f);
+                if (RenderMetamagicStateButton("Off", state == 2))
+                    state = 2;
+
+                ushort nextOn = (ushort)((curOn & ~bit) | (state == 1 ? bit : 0));
+                ushort nextOff = (ushort)((curOff & ~bit) | (state == 2 ? bit : 0));
+                if (nextOn != curOn || nextOff != curOff)
+                {
+                    curOn = nextOn;
+                    curOff = nextOff;
+                    onChange(entry with { MetamagicsOn = curOn, MetamagicsOff = curOff });
+                }
+            }
+            finally
+            {
+                ImGui.PopID();
+            }
+        }
+
+        if ((curOn | curOff) != 0)
+        {
+            ImGui.Separator();
+            if (ImGui.SmallButton("Reset All to Standard"))
+            {
+                onChange(entry with { MetamagicsOn = 0, MetamagicsOff = 0 });
+            }
+        }
+
+        if (entry.IsDirectAction)
+        {
+            ImGui.Separator();
+            if (ImGui.SmallButton("Pin to Free Hotbar Slot"))
+            {
+                if (_engine.PinActionToFreeHotbarSlot(entry.ActionDid, curOn, curOff, out int bar1, out int slot1, out string msg))
+                {
+                    onChange(entry with { Hotbar = bar1, Slot = slot1, MetamagicsOn = curOn, MetamagicsOff = curOff });
+                }
+                _settingsStatus = msg;
+            }
+            if (ImGui.IsItemHovered())
+            {
+                ImGui.SetTooltip("Binds this direct spell/SLA to a free hotbar slot (scanning backwards from Bar 20 Slot 10) with its metamagics and converts this entry to use that slot.");
+            }
+        }
+    }
+
+    private bool RenderMetamagicStateButton(string label, bool active)
+    {
+        if (active)
+            ImGui.PushStyleColor(ImGuiCol.Button, SovereignGoldSoft);
+        bool clicked = ImGui.SmallButton(label);
+        if (active)
+            ImGui.PopStyleColor();
+        return clicked;
+    }
+
     private void RenderSearchableAbilityPicker()
     {
         ImGui.TextColored(SovereignGold, "Searchable Build & Hotbar Ability Picker:");
         bool scanRunning = _engine.IsBuildScanRunning;
-        if (ImGui.Button(scanRunning ? "Scanning Build..." : "Scan Build, Trees, Feats & Hotbars") && !scanRunning)
+        string scanLabel = scanRunning ? "Scanning Build..." : "Scan Build, Trees, Feats & Hotbars";
+        if (ImGui.Button(scanLabel, CalcButtonSize(scanLabel)) && !scanRunning)
         {
             _engine.TriggerBuildAbilityScan();
         }
         ImGui.SameLine(0f, 10f);
-        ImGui.TextColored(scanRunning ? AmberWarn : TextMuted, _engine.BuildScanStatus);
+        TextColoredWrapped(scanRunning ? AmberWarn : TextMuted, _engine.BuildScanStatus);
 
-        ImGui.PushItemWidth(280f);
+        ImGui.PushItemWidth(ScaledItemWidth(280f));
         try
         {
             ImGui.InputTextWithHint(
@@ -1857,7 +2247,7 @@ internal sealed class Dh5HealersHelperUi : IDisposable
         ImGui.SameLine(0f, 10f);
         ImGui.Checkbox("Non-Harmful Only", ref _abilityNonHarmfulOnly);
         ImGui.SameLine(0f, 10f);
-        ImGui.PushItemWidth(165f);
+        ImGui.PushItemWidth(ScaledItemWidth(165f));
         try
         {
             ImGui.Combo("##AbilityCategory", ref _abilityCategoryFilter, AbilityCategoryLabels, AbilityCategoryLabels.Length);
@@ -1889,13 +2279,15 @@ internal sealed class Dh5HealersHelperUi : IDisposable
             TextMuted,
             string.Create(CultureInfo.InvariantCulture, $"Showing {filtered.Length} of {allAbilities.Length} scanned abilities"));
 
+        float rowPitch = Math.Max(ImGui.GetFrameHeight() + 2f, ImGui.GetTextLineHeightWithSpacing() + 4f);
+        float pickerChildHeight = Math.Max(160f, (rowPitch * 7.5f) + 12f);
         try
         {
-            if (ImGui.BeginChild("HH_AbilityPickerList", new Vector2(0f, 185f), ImGuiChildFlags.Borders))
+            if (ImGui.BeginChild("HH_AbilityPickerList", new Vector2(0f, pickerChildHeight), ImGuiChildFlags.Borders))
             {
                 if (filtered.Length == 0)
                 {
-                    ImGui.TextColored(
+                    TextColoredWrapped(
                         TextMuted,
                         allAbilities.Length == 0
                             ? "Click 'Scan Build, Trees, Feats & Hotbars' while logged in to browse your abilities."
@@ -1904,7 +2296,6 @@ internal sealed class Dh5HealersHelperUi : IDisposable
                 else
                 {
                     // Pure-managed O(1) virtualized scroll clipping (zero unsafe code; sub-pixel exact across 500+ skills).
-                    float rowPitch = Math.Max(ImGui.GetTextLineHeightWithSpacing() + 2f, 18f);
                     float startY = ImGui.GetCursorPosY();
                     float scrollY = ImGui.GetScrollY();
                     float viewHeight = ImGui.GetWindowHeight();
@@ -2112,7 +2503,7 @@ internal sealed class Dh5HealersHelperUi : IDisposable
             }
         }
 
-        ImGui.PushItemWidth(190f);
+        ImGui.PushItemWidth(ScaledItemWidth(190f));
         try
         {
             if (ImGui.BeginCombo(comboId, preview))
@@ -2144,7 +2535,7 @@ internal sealed class Dh5HealersHelperUi : IDisposable
 
     private void RenderHotkeysTab()
     {
-        ImGui.TextColored(TextMuted, "Click a hotkey button, press the new key chord (Esc cancels, Backspace clears).");
+        TextColoredWrapped(TextMuted, "Click a hotkey button, press the new key chord (Esc cancels, Backspace clears).");
 
         RenderHotkeyRow(0, "Toggle Plugin ON/OFF", _draft.TogglePluginHotkey, b => _draft.TogglePluginHotkey = b);
         RenderHotkeyRow(1, "Focus Current Target", _draft.FocusTargetHotkey, b => _draft.FocusTargetHotkey = b);
@@ -2155,7 +2546,7 @@ internal sealed class Dh5HealersHelperUi : IDisposable
         RenderHotkeyRow(6, "Copy Chat Scorecard", _draft.CopyScorecardHotkey, b => _draft.CopyScorecardHotkey = b);
         RenderHotkeyRow(7, "Toggle Center Banner", _draft.ToggleBannerHotkey, b => _draft.ToggleBannerHotkey = b);
 
-        if (ImGui.Button("Reset Hotkey Defaults"))
+        if (ImGui.Button("Reset Hotkey Defaults", CalcButtonSize("Reset Hotkey Defaults")))
         {
             _draft.TogglePluginHotkey = Settings.DefaultTogglePluginHotkey;
             _draft.FocusTargetHotkey = Settings.DefaultFocusTargetHotkey;
@@ -2172,24 +2563,28 @@ internal sealed class Dh5HealersHelperUi : IDisposable
 
         ImGui.Separator();
         ImGui.TextColored(SovereignGold, "In-Game Chat Commands (/hh or /healershelper):");
-        ImGui.TextColored(TextMuted, "/hh on|off  •  /hh party  •  /hh focus  •  /hh hp <pct>  •  /hh deathhp <hp|off>  •  /hh range <m|off>");
-        ImGui.TextColored(TextMuted, "/hh banner  •  /hh raid  •  /hh theme <eberron|cannith|feywild>  •  /hh heal  •  /hh target  •  /hh mute <name|clear>  •  /hh score");
+        TextColoredWrapped(TextMuted, "/hh on|off  •  /hh party  •  /hh focus  •  /hh hp <pct>  •  /hh deathhp <hp|off>  •  /hh range <m|off>");
+        TextColoredWrapped(TextMuted, "/hh banner  •  /hh raid  •  /hh theme <eberron|cannith|feywild>  •  /hh heal  •  /hh target  •  /hh mute <name|clear>  •  /hh score");
     }
 
     private void RenderHotkeyRow(int index, string label, HotkeyBinding current, Action<HotkeyBinding> setter)
     {
         bool recording = _recordingHotkeyIndex == index;
         string buttonText = recording ? "Press keys... (Esc cancels)" : current.Format();
+        float uiScale = GetUiScale();
+        float labelColOffset = Math.Max(230f * uiScale, ImGui.CalcTextSize("Quick-Cast Critical (Targetless)").X + 18f);
+        Vector2 hotkeyBtnSize = CalcButtonSize(buttonText, minWidth: 180f);
+        Vector2 clearBtnSize = CalcButtonSize("Clear");
 
         ImGui.AlignTextToFramePadding();
         ImGui.Text(label);
-        ImGui.SameLine(230f);
-        if (ImGui.Button($"{buttonText}###hk_{index}", new Vector2(180f, 0f)))
+        ImGui.SameLine(labelColOffset);
+        if (ImGui.Button($"{buttonText}###hk_{index}", new Vector2(hotkeyBtnSize.X, 0f)))
         {
             _recordingHotkeyIndex = recording ? -1 : index;
         }
         ImGui.SameLine();
-        if (ImGui.Button($"Clear###hk_clear_{index}"))
+        if (ImGui.Button($"Clear###hk_clear_{index}", new Vector2(clearBtnSize.X, 0f)))
         {
             setter(HotkeyBinding.Empty);
             _draftDirty = true;
@@ -2284,7 +2679,7 @@ internal sealed class Dh5HealersHelperUi : IDisposable
         string clean = Settings.NormalizeHexColor(currentHex, fallbackHex);
         Settings.TryParseHexRgb(clean, out int r, out int g, out int b);
         Vector3 col = new(r / 255f, g / 255f, b / 255f);
-        ImGui.PushItemWidth(180f);
+        ImGui.PushItemWidth(ScaledItemWidth(180f));
         try
         {
             // Use ### so dynamic hex text does not mutate ImGuiID mid-drag!
@@ -2400,14 +2795,72 @@ internal sealed class Dh5HealersHelperUi : IDisposable
 
     private static Vector2 MeasureText(ImFontPtr font, float pixelSize, string text)
     {
-        ImGui.PushFont(font, pixelSize);
+        float size = Math.Max(1f, pixelSize);
+        if (string.IsNullOrEmpty(text))
+            return new Vector2(0f, size);
+
+        // Dear ImGui 1.92: CalcTextSizeA measures at raw pixelSize, matching dl.AddText 1.000:1 at every DPI.
+        return font.CalcTextSizeA(size, float.MaxValue, 0f, text);
+    }
+
+    private static float GetUiScale() => Math.Clamp(ImGui.GetFontSize() / 13f, 1.0f, 1.85f);
+
+    private static float ScaledItemWidth(float baseWidth)
+    {
+        float scaled = baseWidth * GetUiScale();
+        float avail = ImGui.GetContentRegionAvail().X;
+        return avail > 80f ? Math.Min(scaled, Math.Max(64f, avail * 0.65f)) : scaled;
+    }
+
+    private static float CalcStepperIntWidth(string sampleDigits)
+    {
+        var style = ImGui.GetStyle();
+        return MathF.Ceiling(
+            ImGui.CalcTextSize(sampleDigits).X
+            + (ImGui.GetFrameHeight() * 2f)
+            + (style.ItemInnerSpacing.X * 2f)
+            + (style.FramePadding.X * 2f)
+            + 14f);
+    }
+
+    private static float CalcInputTextWidth(string sampleText)
+    {
+        var style = ImGui.GetStyle();
+        return MathF.Ceiling(
+            ImGui.CalcTextSize(sampleText).X
+            + (style.FramePadding.X * 2f)
+            + 14f);
+    }
+
+    private static Vector2 CalcButtonSize(string label, float minWidth = 0f, float minHeight = 0f)
+    {
+        var style = ImGui.GetStyle();
+        Vector2 textSize = ImGui.CalcTextSize(label);
+        float w = Math.Max(minWidth * GetUiScale(), MathF.Ceiling(textSize.X + (style.FramePadding.X * 2f) + 10f));
+        float h = Math.Max(minHeight, MathF.Ceiling(Math.Max(ImGui.GetFrameHeight(), textSize.Y + (style.FramePadding.Y * 2f))));
+        return new Vector2(w, h);
+    }
+
+    private static void SameLineWrapIfNeeded(string nextButtonLabel)
+    {
+        var style = ImGui.GetStyle();
+        float nextW = CalcButtonSize(nextButtonLabel).X;
+        float lastItemMaxX = ImGui.GetItemRectMax().X;
+        float contentMaxX = ImGui.GetCursorScreenPos().X + ImGui.GetContentRegionAvail().X;
+        if (lastItemMaxX + style.ItemSpacing.X + nextW <= contentMaxX)
+            ImGui.SameLine();
+    }
+
+    private static void TextColoredWrapped(Vector4 color, string text)
+    {
+        ImGui.PushTextWrapPos(0f);
         try
         {
-            return ImGui.CalcTextSize(text);
+            ImGui.TextColored(color, text);
         }
         finally
         {
-            ImGui.PopFont();
+            ImGui.PopTextWrapPos();
         }
     }
 

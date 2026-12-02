@@ -89,6 +89,77 @@ public sealed record HotkeyBinding(int VirtualKey, bool Ctrl, bool Shift, bool A
     }
 }
 
+public enum HealChannel
+{
+    Auto = 0,
+    Positive = 1,
+    Negative = 2,
+    Repair = 3,
+    Universal = 4
+}
+
+[Flags]
+public enum MetamagicFlags : ushort
+{
+    None = 0x0000,
+    Extend = 0x0001,
+    Empower = 0x0002,
+    EmpowerHeal = 0x0004,
+    Maximize = 0x0008,
+    Quicken = 0x0010,
+    Enlarge = 0x0080,
+    Intensify = 0x0100,
+    Accelerate = 0x0800,
+    KnownSupportedMask = Extend | Empower | EmpowerHeal | Maximize | Quicken | Enlarge | Intensify | Accelerate,
+    DefaultHealingMask = Quicken | EmpowerHeal | Maximize | Empower | Enlarge | Accelerate
+}
+
+internal readonly record struct MetamagicDescriptor(
+    MetamagicFlags Flag,
+    string DisplayName,
+    string ShortCode,
+    uint AcquisitionPropertyId);
+
+internal static class MetamagicCatalog
+{
+    public const uint MetamagicAcquisitionArrayPropertyId = 0x10001856u;
+
+    public static readonly MetamagicDescriptor[] All =
+    [
+        new(MetamagicFlags.Quicken, "Quicken", "Qck", 0x1000203Eu),
+        new(MetamagicFlags.EmpowerHeal, "Empower Healing", "EmpH", 0x100022E8u),
+        new(MetamagicFlags.Maximize, "Maximize", "Max", 0x10002043u),
+        new(MetamagicFlags.Empower, "Empower", "Emp", 0x10002046u),
+        new(MetamagicFlags.Intensify, "Intensify", "Int", 0x1000A7ACu),
+        new(MetamagicFlags.Enlarge, "Enlarge", "Enl", 0x10002049u),
+        new(MetamagicFlags.Extend, "Extend", "Ext", 0x1000203Du),
+        new(MetamagicFlags.Accelerate, "Accelerate", "Acc", 0x1000BED2u)
+    ];
+
+    public static ushort SupportedMaskFor(ushort allowedMask)
+    {
+        ushort filtered = (ushort)(allowedMask & (ushort)MetamagicFlags.KnownSupportedMask);
+        return filtered != 0 ? filtered : (ushort)MetamagicFlags.DefaultHealingMask;
+    }
+
+    public static string FormatShortSummary(ushort onMask, ushort offMask)
+    {
+        if (onMask == 0 && offMask == 0)
+            return "MM";
+
+        var parts = new List<string>(4);
+        for (int i = 0; i < All.Length; i++)
+        {
+            ushort bit = (ushort)All[i].Flag;
+            if ((onMask & bit) != 0)
+                parts.Add("+" + All[i].ShortCode);
+            else if ((offMask & bit) != 0)
+                parts.Add("-" + All[i].ShortCode);
+        }
+        return parts.Count > 0 ? string.Join(",", parts) : "MM";
+    }
+}
+
 public sealed record QuickCastEntry(
     int Hotbar,
     int Slot,
@@ -97,6 +168,10 @@ public sealed record QuickCastEntry(
     double CooldownSeconds = 0.0,
     bool Enabled = true)
 {
+    public ushort MetamagicsOn { get; init; }
+    public ushort MetamagicsOff { get; init; }
+    public HealChannel Channel { get; init; } = HealChannel.Auto;
+
     public bool IsHotbar => Hotbar is >= 1 and <= 20 && Slot is >= 1 and <= 10;
     public bool IsDirectAction => !IsHotbar && ActionDid > 0;
     public bool IsConfigured => IsHotbar || IsDirectAction;
@@ -111,7 +186,15 @@ public sealed record QuickCastEntry(
         string cleanName = (Name ?? "").Trim();
         if (cleanName.Length > 80)
             cleanName = cleanName[..80];
-        return new QuickCastEntry(hb, sl, ActionDid, cleanName, cd, Enabled);
+        ushort cleanOn = (ushort)(MetamagicsOn & (ushort)MetamagicFlags.KnownSupportedMask);
+        ushort cleanOff = (ushort)(MetamagicsOff & (ushort)MetamagicFlags.KnownSupportedMask & ~cleanOn);
+        HealChannel cleanChannel = Enum.IsDefined(Channel) ? Channel : HealChannel.Auto;
+        return new QuickCastEntry(hb, sl, ActionDid, cleanName, cd, Enabled)
+        {
+            MetamagicsOn = cleanOn,
+            MetamagicsOff = cleanOff,
+            Channel = cleanChannel
+        };
     }
 
     public string FormatLabel()
@@ -175,7 +258,185 @@ internal sealed record ResolvedActionMetadata(
     int SpCost,
     bool IsActive,
     bool IsToggle,
-    bool IsHarmful);
+    bool IsHarmful)
+{
+    public bool IsHealingOrRaiseRelevant { get; init; }
+    public bool RequiresEquipBeforeUse { get; init; }
+    public ushort AllowedMetamagicMask { get; init; }
+    public bool CanBeAppliedToTheDead { get; init; }
+}
+
+internal static class HealerAbilityClassifier
+{
+    private static readonly string[] SubstringKeywords =
+    [
+        "cure",
+        "heal",
+        "cocoon",
+        "renewal",
+        "repair",
+        "reconstruct",
+        "inflict",
+        "negative energy",
+        "death aura",
+        "raise",
+        "resurrect",
+        "panacea",
+        "wounds",
+        "pillar",
+        "admixture",
+        "wholeness",
+        "scroll of",
+        "spring to summer",
+        "unyielding sovereignty",
+        "positive energy"
+    ];
+
+    private static readonly string[] WordKeywords =
+    [
+        "harm",
+        "hands",
+        "blood"
+    ];
+
+    public static bool IsHealingOrRaiseRelevant(string? name, bool canBeAppliedToTheDead)
+    {
+        if (canBeAppliedToTheDead)
+            return true;
+
+        if (string.IsNullOrWhiteSpace(name))
+            return false;
+
+        string lower = name.Trim().ToLowerInvariant();
+        for (int i = 0; i < SubstringKeywords.Length; i++)
+        {
+            if (lower.Contains(SubstringKeywords[i], StringComparison.Ordinal))
+                return true;
+        }
+
+        for (int i = 0; i < WordKeywords.Length; i++)
+        {
+            if (ContainsWholeWord(lower, WordKeywords[i]))
+                return true;
+        }
+
+        return false;
+    }
+
+    public static HealChannel InferAutoHealChannel(string? abilityName)
+    {
+        if (string.IsNullOrWhiteSpace(abilityName))
+            return HealChannel.Positive;
+
+        string lower = abilityName.Trim().ToLowerInvariant();
+        if (lower.Contains("reconstruct", StringComparison.Ordinal)
+            || lower.Contains("repair systems", StringComparison.Ordinal)
+            || lower.Contains("curative admixture: repair", StringComparison.Ordinal)
+            || ContainsWholeWord(lower, "repair")
+            || lower.StartsWith("repair ", StringComparison.Ordinal))
+        {
+            return HealChannel.Repair;
+        }
+
+        if (lower.Contains("curative admixture: inflict", StringComparison.Ordinal)
+            || lower.Contains("inflict", StringComparison.Ordinal)
+            || lower.Contains("negative energy", StringComparison.Ordinal)
+            || lower.Contains("death aura", StringComparison.Ordinal)
+            || ContainsWholeWord(lower, "harm"))
+        {
+            return HealChannel.Negative;
+        }
+
+        return HealChannel.Positive;
+    }
+
+    public static HealChannel ResolveEffectiveChannel(QuickCastEntry entry, string? resolvedName = null)
+    {
+        ArgumentNullException.ThrowIfNull(entry);
+        if (entry.Channel != HealChannel.Auto && Enum.IsDefined(entry.Channel))
+            return entry.Channel;
+
+        string? lookupName = !string.IsNullOrWhiteSpace(entry.Name) ? entry.Name : resolvedName;
+        return InferAutoHealChannel(lookupName);
+    }
+
+    public static bool CanMemberReceiveChannel(WatchedMemberSnapshot member, HealChannel effectiveChannel)
+    {
+        ArgumentNullException.ThrowIfNull(member);
+        return effectiveChannel switch
+        {
+            HealChannel.Positive => !member.IsUndeadForm && !member.IsHealBlocked,
+            HealChannel.Negative => member.IsUndeadForm
+                || (member.NegativeHealingMultiplier is float neg
+                    && float.IsFinite(neg)
+                    && neg > LifeStatusEvaluator.HealBlockMultiplierThreshold),
+            HealChannel.Repair => member.IsConstructRepairable
+                || (member.RepairHealingMultiplier is float rep
+                    && float.IsFinite(rep)
+                    && rep > LifeStatusEvaluator.HealBlockMultiplierThreshold),
+            HealChannel.Universal => true,
+            _ => !member.IsUndeadForm && !member.IsHealBlocked
+        };
+    }
+
+    public static bool HasCompatibleHealEntry(
+        WatchedMemberSnapshot member,
+        QuickCastEntry[]? healChain,
+        Func<QuickCastEntry, string?>? nameResolver = null)
+    {
+        ArgumentNullException.ThrowIfNull(member);
+        if (healChain is null || healChain.Length == 0)
+            return CanMemberReceiveChannel(member, HealChannel.Positive);
+
+        bool anyEnabled = false;
+        for (int i = 0; i < healChain.Length; i++)
+        {
+            var entry = healChain[i];
+            if (entry is null || !entry.Enabled || !entry.IsConfigured)
+                continue;
+            anyEnabled = true;
+            HealChannel effective = ResolveEffectiveChannel(entry, nameResolver?.Invoke(entry));
+            if (CanMemberReceiveChannel(member, effective))
+                return true;
+        }
+
+        return !anyEnabled && CanMemberReceiveChannel(member, HealChannel.Positive);
+    }
+
+    public static string FormatChannelTag(HealChannel channel) => channel switch
+    {
+        HealChannel.Auto => "Auto",
+        HealChannel.Positive => "Pos",
+        HealChannel.Negative => "Neg",
+        HealChannel.Repair => "Rep",
+        HealChannel.Universal => "All",
+        _ => "Auto"
+    };
+
+    public static string DescribeIncompatibility(WatchedMemberSnapshot member, HealChannel effectiveChannel) =>
+        effectiveChannel switch
+        {
+            HealChannel.Positive => member.IsUndeadForm ? "target undead" : "target heal-blocked",
+            HealChannel.Negative => "target living",
+            HealChannel.Repair => "target non-construct",
+            _ => "incompatible"
+        };
+
+    private static bool ContainsWholeWord(string lowerText, string word)
+    {
+        int idx = 0;
+        while ((idx = lowerText.IndexOf(word, idx, StringComparison.Ordinal)) >= 0)
+        {
+            bool leftOk = idx == 0 || !char.IsLetterOrDigit(lowerText[idx - 1]);
+            int after = idx + word.Length;
+            bool rightOk = after >= lowerText.Length || !char.IsLetterOrDigit(lowerText[after]);
+            if (leftOk && rightOk)
+                return true;
+            idx += word.Length;
+        }
+        return false;
+    }
+}
 
 // Pure portable cooldown, charge, and SP readiness tracker shared by DH 5 engine & unit tests.
 internal sealed class QuickCastCooldownTracker

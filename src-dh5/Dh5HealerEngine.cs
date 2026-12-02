@@ -60,15 +60,24 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
     private const int MaxErrorCooldownEntries = 64;
     private const int MaxMetadataCacheEntries = 2048;
 
+    private const uint WeenieNameStringInfoPropertyId = 0x0000011Cu;
+    private const uint WeenieNameQualifiedStringInfoPropertyId = 0x100018AAu;
+    private const uint SpellPropertyId = 0x100011AFu;
     private const uint SpellMasterPropertyId = 0x100011CBu;
     private const uint UsageActionDidPropertyId = 0x10001AE9u;
     private const uint EnhancementCellFeatPropertyId = 0x10005CFDu;
     private const uint EnhancementCellFeatArrayPropertyId = 0x10005CFBu;
     private const uint FeatPropertyId = 0x10001801u;
+    private const uint FeatBaseFeatPropertyId = 0x10001809u;
+    private const uint FeatGrantedSpellPropertyId = 0x1000354Du;
+    private const uint FeatGrantedSpellsArrayPropertyId = 0x100087D6u;
     private const uint ActionNameStringInfoPropertyId = 0x10001A56u;
     private const uint ActionIsActivePropertyId = 0x10001AE6u;
     private const uint ActionIsTogglePropertyId = 0x10001AE5u;
     private const uint ActionIsHarmfulPropertyId = 0x1000275Cu;
+    private const uint EffectCanBeAppliedToTheDeadPropertyId = 0x10000FC0u;
+    private const uint InventoryCanBeEquippedPropertyId = 0x100019FCu;
+    private const uint SpellMetamagicFlagsPropertyId = 0x1000204Cu;
     private const uint ActionSpCostPropertyId = 0x10003BE4u;
     private const uint SpellSpCostOverridePropertyId = 0x10002078u;
     private const uint ActionCooldownDuration1PropertyId = 0x10001DCBu;
@@ -77,6 +86,8 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
     private const uint ActionCooldownTimer1PropertyId = 0x10001DCAu;
     private const uint ActionCooldownTimer2PropertyId = 0x10001DC6u;
     private const uint ActionCooldownTimer3PropertyId = 0x10001DC7u;
+    private const uint ScrollCooldownTimerPropertyId = 0x10001EF0u;
+    private const uint WandCooldownTimerPropertyId = 0x10001EF2u;
     private const uint FeatActivationCounterNamePropertyId = 0x10002253u;
     private const uint ActionRequiredNonZeroPropId = 0x100041BDu;
     private const uint GrantedFeatArrayPropertyId = 0x10001510u;
@@ -84,9 +95,15 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
     private const uint AdvancementFeatPropertyId = 0x100012EBu;
     private const uint AdvancementFeatArrayPropertyId = 0x10002125u;
     private const uint AdvancementGrsFeatTrainedPropertyId = 0x100025BEu;
+    private const uint AdvancementSpellPropertyId = 0x100012E8u;
+    private const uint AdvancementSpellArrayPropertyId = 0x10001529u;
+    private const uint AdvancementGrsSpellTrainedPropertyId = 0x100025BDu;
+    private const uint StartingSpellPreparedEntryPropertyId = 0x10001891u;
     private const uint FeatList1PropertyId = 0x100015EFu;
     private const uint FeatList2PropertyId = 0x100015F0u;
     private const uint WeaponSetShortcutType = 18u;
+    private const double ServerTimerDispatchDebounceSeconds = 0.25;
+    private const double EquipHotbarPrimeWindowSeconds = 2.0;
     private const string DefaultBuildScanStatus = "Click 'Scan Build, Trees, Feats & Hotbars' to browse your character's skills.";
 
     private const int VkShift = 0x10;
@@ -116,7 +133,11 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
         int SpCost,
         bool IsHarmful,
         bool IsToggle,
-        string SearchText);
+        string SearchText)
+    {
+        public bool IsHealingOrRaiseRelevant { get; init; }
+        public ushort AllowedMetamagicMask { get; init; }
+    }
 
     internal sealed record QuickCastReadinessSnapshot(
         QuickCastReadiness[] HealReadiness,
@@ -184,7 +205,8 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
         double ServerTimestamp,
         bool SelfHydrationSucceeded,
         Dictionary<uint, double>? SelfCooldownExpiries,
-        Dictionary<uint, int?>? SelfChargeObservations);
+        Dictionary<uint, int?>? SelfChargeObservations,
+        ushort? ObservedOwnedMetamagicMask = null);
 
     private readonly IDdoGameDataProvider _data;
     private readonly IDdoEventProvider _events;
@@ -206,6 +228,13 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
     private readonly HashSet<ulong> _confirmedDeadIds = new();
     private readonly Dictionary<ulong, int> _cachedIncapBonus = new();
     private readonly Dictionary<ulong, double> _raiseLockoutMirror = new();
+    private readonly Dictionary<(int Bar1, int Slot1), (double PrimedAt, long ChainToken)> _equippedHotbarPrimed = new();
+    private readonly Dictionary<uint, (uint Bar0, uint Slot0)> _pluginBoundMetamagicSlots = new();
+    private long _equipChainSeq;
+    private int _ownedMetamagicMaskBits;
+    private int _ownedMetamagicsHydrated;
+    private uint[] _cachedBuildSpellDids = Array.Empty<uint>();
+    internal int FollowUpEquipCastDelayMs { get; set; } = 350;
     private readonly object _gate = new();
     private readonly object _diskLock = new();
     private readonly object _logLock = new();
@@ -429,7 +458,7 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
             {
                 int bar1 = (int)slot.Bar + 1;
                 int slot1 = (int)slot.Slot + 1;
-                uint refDid = (slot.ItemIid == 0 && slot.ShortcutType != WeaponSetShortcutType)
+                uint refDid = (slot.ShortcutType != WeaponSetShortcutType && slot.ReferenceDid > 0)
                     ? slot.ReferenceDid
                     : 0u;
                 ResolvedActionMetadata? meta = refDid > 0 ? ResolveActionMetadata(refDid) : null;
@@ -459,12 +488,23 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
 
     private double ResolveLocalCooldownForHotbarPress(int bar1, int slot1, uint refDid, ResolvedActionMetadata? meta)
     {
+        // Equip-required items/scrolls (Inventory_CanBeEquipped == 1) must NEVER impose a blind local
+        // lockout on OnHotbarUsage because press #1 only equips into main hand without casting.
+        if (meta?.RequiresEquipBeforeUse == true)
+            return 0.0;
+
         Settings snap = ReadSettingsSnapshot();
         double overrideCd = FindMatchingEntryCooldownOverride(snap.QuickHealPriority, bar1, slot1, refDid);
         if (overrideCd <= 0.0)
             overrideCd = FindMatchingEntryCooldownOverride(snap.QuickRaisePriority, bar1, slot1, refDid);
         if (overrideCd > 0.0)
             return overrideCd;
+
+        // When hydratable server cooldown timers exist, only apply a tiny 0.25s dispatch debounce
+        // instead of a blind 6.0s BaseCooldownSeconds lockout while server timers govern readiness.
+        if (meta is { CooldownTimerPropIds.Length: > 0 })
+            return ServerTimerDispatchDebounceSeconds;
+
         return meta?.BaseCooldownSeconds ?? 0.0;
     }
 
@@ -1046,6 +1086,19 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
         }
     }
 
+    public void SetRaidHudEnabled(bool enabled)
+    {
+        lock (_gate)
+        {
+            if (_disposed || _settings.RaidHudEnabled == enabled)
+                return;
+            var updated = _settings.Copy();
+            updated.RaidHudEnabled = enabled;
+            updated.RaidHudDefaultSchemaVersion = Settings.CurrentRaidHudDefaultSchemaVersion;
+            CommitSettingsLocked(updated);
+        }
+    }
+
     public void SetPluginEnabled(bool enabled)
     {
         lock (_gate)
@@ -1401,23 +1454,101 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
     internal KnownSpellEntry[] ScanKnownSpells()
     {
         var distinctDids = new HashSet<uint>();
+        CollectSpellbookDids(distinctDids, preparedSet: null);
+
+        uint[] cachedBuildSpells = Volatile.Read(ref _cachedBuildSpellDids);
+        for (int i = 0; i < cachedBuildSpells.Length; i++)
+            if (cachedBuildSpells[i] != 0) distinctDids.Add(cachedBuildSpells[i]);
+
+        // If GetSpellbooks() was empty (e.g., mid-session DH attach) and no cached build spells exist yet,
+        // kick off a quick non-blocking background fetch so subsequent clicks / scans include ICharacter spells.
+        if (distinctDids.Count == 0)
+        {
+            ulong? charId = SafeGetCurrentCharacterId();
+            if (charId is > 0 and < ulong.MaxValue)
+            {
+                try
+                {
+                    Task<ICharacter?> buildTask = SafeGetCharacterBuildDataAsync(charId.Value);
+                    if (buildTask.IsCompletedSuccessfully && buildTask.Result?.Properties is { } charProps)
+                    {
+                        var featDids = new HashSet<uint>();
+                        CollectFeatDidsFromProperties(charProps, featDids, depth: 0);
+                        CollectTrainedSpellDidsFromProperties(charProps, distinctDids, depth: 0);
+                        CollectGrantedSpellDidsFromFeats(featDids, distinctDids);
+                        Volatile.Write(ref _cachedBuildSpellDids, distinctDids.ToArray());
+                    }
+                }
+                catch (Exception ex)
+                {
+                    LogErrorRateLimited("scan-spellbooks-char", ex);
+                }
+            }
+        }
+
+        return BuildKnownSpellEntries(distinctDids);
+    }
+
+    internal async Task<KnownSpellEntry[]> ScanKnownSpellsAsync()
+    {
+        var distinctDids = new HashSet<uint>();
+        CollectSpellbookDids(distinctDids, preparedSet: null);
+
+        ulong? charId = SafeGetCurrentCharacterId();
+        if (charId is > 0 and < ulong.MaxValue)
+        {
+            try
+            {
+                ICharacter? buildData = await SafeGetCharacterBuildDataAsync(charId.Value).ConfigureAwait(false);
+                if (buildData?.Properties is { } charProps)
+                {
+                    var buildSpells = new HashSet<uint>();
+                    var featDids = new HashSet<uint>();
+                    CollectFeatDidsFromProperties(charProps, featDids, depth: 0);
+                    CollectTrainedSpellDidsFromProperties(charProps, buildSpells, depth: 0);
+                    CollectGrantedSpellDidsFromFeats(featDids, buildSpells);
+                    foreach (uint sd in buildSpells)
+                        distinctDids.Add(sd);
+                    Volatile.Write(ref _cachedBuildSpellDids, buildSpells.ToArray());
+                }
+            }
+            catch (Exception ex)
+            {
+                LogErrorRateLimited("scan-spellbooks-async", ex);
+            }
+        }
+
+        return BuildKnownSpellEntries(distinctDids);
+    }
+
+    private void CollectSpellbookDids(HashSet<uint> target, HashSet<uint>? preparedSet)
+    {
         try
         {
             var spellbooks = _data.GetSpellbooks();
-            if (spellbooks is not null)
+            if (spellbooks is null)
+                return;
+
+            foreach (var book in spellbooks)
             {
-                foreach (var book in spellbooks)
+                if (book is null) continue;
+                if (book.PreparedSpells is not null)
                 {
-                    if (book is null) continue;
-                    if (book.PreparedSpells is not null)
+                    foreach (uint did in book.PreparedSpells)
                     {
-                        foreach (uint did in book.PreparedSpells)
-                            if (did != 0) distinctDids.Add(did);
+                        if (did != 0)
+                        {
+                            preparedSet?.Add(did);
+                            target.Add(did);
+                        }
                     }
-                    if (book.KnownSpells is not null)
+                }
+                if (book.KnownSpells is not null)
+                {
+                    foreach (uint did in book.KnownSpells)
                     {
-                        foreach (uint did in book.KnownSpells)
-                            if (did != 0) distinctDids.Add(did);
+                        if (did != 0)
+                            target.Add(did);
                     }
                 }
             }
@@ -1425,9 +1556,11 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
         catch (Exception ex)
         {
             LogErrorRateLimited("scan-spellbooks", ex);
-            return Array.Empty<KnownSpellEntry>();
         }
+    }
 
+    private KnownSpellEntry[] BuildKnownSpellEntries(HashSet<uint> distinctDids)
+    {
         var results = new List<KnownSpellEntry>(distinctDids.Count);
         foreach (uint did in distinctDids)
         {
@@ -1473,29 +1606,35 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
         bool isActive = false;
         bool isToggle = false;
         bool isHarmful = false;
+        bool canBeAppliedToTheDead = false;
+        bool baseCanBeEquipped = false;
+        bool hasUsageOrScrollTimer = false;
+        ushort allowedMetamagicMask = 0;
         bool hop0PropsLoaded = false;
         bool hadError = false;
 
         try
         {
             uint currentDid = did;
-            Span<uint> visited = stackalloc uint[5];
+            Span<uint> visited = stackalloc uint[7];
             int visitedCount = 0;
             bool followedUsageAction = false;
             bool followedSpellMaster = false;
+            bool lockedOuterActiveFeat = false;
 
-            for (int hop = 0; hop < 4 && currentDid != 0; hop++)
+            static bool IsVisited(uint candidate, ReadOnlySpan<uint> seen, int count)
             {
-                bool alreadySeen = false;
-                for (int v = 0; v < visitedCount; v++)
+                for (int v = 0; v < count; v++)
                 {
-                    if (visited[v] == currentDid)
-                    {
-                        alreadySeen = true;
-                        break;
-                    }
+                    if (seen[v] == candidate)
+                        return true;
                 }
-                if (alreadySeen)
+                return false;
+            }
+
+            for (int hop = 0; hop < 6 && currentDid != 0; hop++)
+            {
+                if (IsVisited(currentDid, visited, visitedCount))
                     break;
                 visited[visitedCount++] = currentDid;
 
@@ -1503,7 +1642,10 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
                 if (props is null)
                     break;
                 if (hop == 0)
+                {
                     hop0PropsLoaded = true;
+                    baseCanBeEquipped = TryReadBoolWeenieProp(props, InventoryCanBeEquippedPropertyId) == true;
+                }
 
                 if (string.IsNullOrEmpty(resolvedName) && TryExtractWeenieName(props, currentDid) is { Length: > 0 } extractedName)
                     resolvedName = extractedName;
@@ -1521,6 +1663,13 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
                 if (hopToggle) isToggle = true;
                 if (hopHarmful) isHarmful = true;
 
+                if (TryReadBoolWeenieProp(props, EffectCanBeAppliedToTheDeadPropertyId) == true)
+                    canBeAppliedToTheDead = true;
+
+                uint? hopMetaMask = ReadPropertyIdRef(props, SpellMetamagicFlagsPropertyId);
+                if (hopMetaMask is > 0)
+                    allowedMetamagicMask |= unchecked((ushort)(hopMetaMask.Value & 0xFFFFu));
+
                 double hopCd = 0.0;
                 hopCd = Math.Max(hopCd, TryReadCooldownDurationWeenieProp(props, ActionCooldownDuration1PropertyId));
                 hopCd = Math.Max(hopCd, TryReadCooldownDurationWeenieProp(props, ActionCooldownDuration2PropertyId));
@@ -1536,24 +1685,72 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
                 if (t2 is > 0 && !timerIds.Contains(t2.Value)) { timerIds.Add(t2.Value); hopHasTimers = true; }
                 if (t3 is > 0 && !timerIds.Contains(t3.Value)) { timerIds.Add(t3.Value); hopHasTimers = true; }
 
+                if (t1 is ScrollCooldownTimerPropertyId or WandCooldownTimerPropertyId
+                    || t2 is ScrollCooldownTimerPropertyId or WandCooldownTimerPropertyId
+                    || t3 is ScrollCooldownTimerPropertyId or WandCooldownTimerPropertyId)
+                {
+                    hasUsageOrScrollTimer = true;
+                }
+
                 uint? reqProp = ReadPropertyIdRef(props, FeatActivationCounterNamePropertyId)
                     ?? ReadPropertyIdRef(props, ActionRequiredNonZeroPropId);
                 if (!requiredNonZeroPropId.HasValue && reqProp is > 0)
                     requiredNonZeroPropId = reqProp.Value;
 
-                if (!followedSpellMaster && (followedUsageAction || hopActive || hopHasTimers || hopCd > 0.0 || hopSpCost > 0 || reqProp is > 0))
-                    resolvedActionDid = currentDid;
+                // CRITICAL: When an outer Feat/SLA already has Action_IsActive == true (e.g., Rejuvenation Cocoon,
+                // Renewal, Healing Pillar, Close Wounds SLA, Curative Admixture: Heal), KEEP that outer Feat DID as
+                // resolvedActionDid so SLA SpCost and SLA Timer1 are preserved while we inspect GrantedSpell ->
+                // Spell_Master for SpellMetamagicFlags (0x1000204C), CanBeAppliedToTheDead (0x10000FC0), & timers!
+                if (!lockedOuterActiveFeat && !followedSpellMaster)
+                {
+                    if (hopActive && !followedUsageAction)
+                    {
+                        resolvedActionDid = currentDid;
+                        lockedOuterActiveFeat = true;
+                    }
+                    else if (followedUsageAction || hopActive || hopHasTimers || hopCd > 0.0 || hopSpCost > 0 || reqProp is > 0)
+                    {
+                        resolvedActionDid = currentDid;
+                    }
+                }
 
                 uint nextUsageDid = ReadPropertyIdRef(props, UsageActionDidPropertyId) ?? 0u;
-                if (nextUsageDid != 0 && nextUsageDid != currentDid)
+                if (nextUsageDid != 0 && !IsVisited(nextUsageDid, visited, visitedCount))
                 {
+                    hasUsageOrScrollTimer = true;
                     currentDid = nextUsageDid;
                     followedUsageAction = true;
                     continue;
                 }
 
+                uint nextSpellDid = ReadPropertyIdRef(props, SpellPropertyId) ?? 0u;
+                if (nextSpellDid != 0 && !IsVisited(nextSpellDid, visited, visitedCount))
+                {
+                    if (resolvedActionDid == 0)
+                        resolvedActionDid = currentDid;
+                    currentDid = nextSpellDid;
+                    followedUsageAction = true;
+                    continue;
+                }
+
+                uint nextGrantedSpell = ReadPropertyIdRef(props, FeatGrantedSpellPropertyId)
+                    ?? ReadFirstFeatDidFromArray(props, FeatGrantedSpellsArrayPropertyId)
+                    ?? 0u;
+                if (nextGrantedSpell != 0 && !IsVisited(nextGrantedSpell, visited, visitedCount))
+                {
+                    if (resolvedActionDid == 0 && hopActive)
+                    {
+                        resolvedActionDid = currentDid;
+                        lockedOuterActiveFeat = true;
+                    }
+                    currentDid = nextGrantedSpell;
+                    if (!lockedOuterActiveFeat)
+                        followedUsageAction = true;
+                    continue;
+                }
+
                 uint nextSpellMaster = ReadPropertyIdRef(props, SpellMasterPropertyId) ?? 0u;
-                if (nextSpellMaster != 0 && nextSpellMaster != currentDid)
+                if (nextSpellMaster != 0 && !IsVisited(nextSpellMaster, visited, visitedCount))
                 {
                     if (resolvedActionDid == 0)
                         resolvedActionDid = currentDid;
@@ -1562,11 +1759,18 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
                     continue;
                 }
 
+                uint nextBaseFeat = ReadPropertyIdRef(props, FeatBaseFeatPropertyId) ?? 0u;
+                if (nextBaseFeat != 0 && !IsVisited(nextBaseFeat, visited, visitedCount))
+                {
+                    currentDid = nextBaseFeat;
+                    continue;
+                }
+
                 uint nextDid = ReadPropertyIdRef(props, EnhancementCellFeatPropertyId)
                     ?? ReadFirstFeatDidFromArray(props, EnhancementCellFeatArrayPropertyId)
                     ?? ReadPropertyIdRef(props, FeatPropertyId)
                     ?? 0u;
-                if (nextDid == 0 || nextDid == currentDid)
+                if (nextDid == 0 || IsVisited(nextDid, visited, visitedCount))
                     break;
                 currentDid = nextDid;
             }
@@ -1576,6 +1780,9 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
             hadError = true;
             LogErrorRateLimited("weenie-meta", ex);
         }
+
+        bool requiresEquipBeforeUse = baseCanBeEquipped && hasUsageOrScrollTimer;
+        bool isHealingOrRaiseRelevant = HealerAbilityClassifier.IsHealingOrRaiseRelevant(resolvedName, canBeAppliedToTheDead);
 
         var meta = new ResolvedActionMetadata(
             did,
@@ -1587,11 +1794,87 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
             spCost,
             isActive,
             isToggle,
-            isHarmful);
+            isHarmful)
+        {
+            IsHealingOrRaiseRelevant = isHealingOrRaiseRelevant,
+            RequiresEquipBeforeUse = requiresEquipBeforeUse,
+            AllowedMetamagicMask = allowedMetamagicMask,
+            CanBeAppliedToTheDead = canBeAppliedToTheDead
+        };
 
         if (hop0PropsLoaded && !hadError && (!string.IsNullOrEmpty(resolvedName) || _data.PropertyMaster is not null))
             _actionMetaCache[did] = meta;
         return meta;
+    }
+
+    internal string ResolveEntryDisplayName(QuickCastEntry? entry)
+    {
+        if (entry is null || !entry.IsConfigured)
+            return "Unconfigured";
+
+        if (!string.IsNullOrWhiteSpace(entry.Name))
+            return entry.FormatLabel();
+
+        ResolvedActionMetadata? meta = ResolveMetadataForEntry(entry);
+        if (!string.IsNullOrWhiteSpace(meta?.Name))
+        {
+            return entry.IsHotbar
+                ? string.Create(CultureInfo.InvariantCulture, $"{meta.Name} (B{entry.Hotbar}:S{entry.Slot})")
+                : meta.Name;
+        }
+
+        return entry.FormatLabel();
+    }
+
+    internal ushort GetAllowedMetamagicMaskForEntry(QuickCastEntry? entry)
+    {
+        ResolvedActionMetadata? meta = ResolveMetadataForEntry(entry);
+        return MetamagicCatalog.SupportedMaskFor(meta?.AllowedMetamagicMask ?? 0);
+    }
+
+    internal ushort OwnedMetamagicMask => unchecked((ushort)Volatile.Read(ref _ownedMetamagicMaskBits));
+    internal bool OwnedMetamagicsHydrated => Volatile.Read(ref _ownedMetamagicsHydrated) != 0;
+
+    private void MaskEffectiveMetamagics(ushort requestedOn, ushort requestedOff, out ushort effectiveOn, out ushort effectiveOff)
+    {
+        ushort owned = OwnedMetamagicMask;
+        ushort capMask = (OwnedMetamagicsHydrated || owned != 0)
+            ? owned
+            : (ushort)MetamagicFlags.KnownSupportedMask;
+        effectiveOn = (ushort)(requestedOn & capMask);
+        effectiveOff = (ushort)(requestedOff & capMask & ~effectiveOn);
+    }
+
+    internal bool CanHealMemberWithConfiguredChain(WatchedMemberSnapshot member)
+    {
+        if (member is null)
+            return false;
+        if (member.IsTrulyDead)
+            return !member.IsRaiseWarded && !member.IsRaiseLockedOut;
+
+        Settings snap = ReadSettingsSnapshot();
+        return HealerAbilityClassifier.HasCompatibleHealEntry(
+            member,
+            snap.GetEffectiveQuickCastChain(isRaise: false),
+            ResolveEntryNameForChannel);
+    }
+
+    private bool CanHealMemberLocked(WatchedMemberSnapshot member)
+    {
+        if (member.IsTrulyDead)
+            return !member.IsRaiseWarded && !member.IsRaiseLockedOut;
+
+        return HealerAbilityClassifier.HasCompatibleHealEntry(
+            member,
+            _settings.GetEffectiveQuickCastChain(isRaise: false),
+            ResolveEntryNameForChannel);
+    }
+
+    private string? ResolveEntryNameForChannel(QuickCastEntry entry)
+    {
+        if (!string.IsNullOrWhiteSpace(entry.Name))
+            return entry.Name;
+        return ResolveMetadataForEntry(entry)?.Name;
     }
 
     private void ResetCharacterSessionAbilityState()
@@ -1600,6 +1883,11 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
         Volatile.Write(ref _scannedBuildAbilities, Array.Empty<BuildAbilityEntry>());
         Volatile.Write(ref _buildScanStatus, DefaultBuildScanStatus);
         Volatile.Write(ref _hotbarDidMap, FrozenDictionary<(int Bar1, int Slot1), uint>.Empty);
+        Volatile.Write(ref _cachedBuildSpellDids, Array.Empty<uint>());
+        Volatile.Write(ref _ownedMetamagicMaskBits, 0);
+        Volatile.Write(ref _ownedMetamagicsHydrated, 0);
+        _equippedHotbarPrimed.Clear();
+        _pluginBoundMetamagicSlots.Clear();
         _lastHotbarMapRefreshAt = double.NegativeInfinity;
     }
 
@@ -1639,7 +1927,7 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
             {
                 if (slot is null || slot.Bar >= 20 || slot.Slot >= 10)
                     continue;
-                if (slot.ItemIid == 0 && slot.ShortcutType != WeaponSetShortcutType && slot.ReferenceDid > 0)
+                if (slot.ShortcutType != WeaponSetShortcutType && slot.ReferenceDid > 0)
                 {
                     map[((int)slot.Bar + 1, (int)slot.Slot + 1)] = slot.ReferenceDid;
                 }
@@ -1711,29 +1999,60 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
 
     private static uint? ReadPropertyIdRef(IPropertyCollection props, uint propId)
     {
+        // Guard each SDK accessor independently: in DH 5, GetUInt32PropertyValue returns null on
+        // PropertyID-typed properties such as 0x10001DCA/0x10001DC6/0x10001DC7, while GetProperty /
+        // GetProperty<IUInt32Property> / GetPropertyIdProperty expose IUInt32Property.UInt32Value.
         try
         {
-            uint? val = props.GetPropertyIdProperty(propId)?.UInt32Value
-                ?? props.GetUInt32PropertyValue(propId);
-            if (val is > 0)
-                return val;
+            uint? pidVal = props.GetPropertyIdProperty(propId)?.UInt32Value;
+            if (pidVal is > 0)
+                return pidVal;
+        }
+        catch { }
 
+        try
+        {
             IProperty? raw = props.GetProperty(propId);
             if (raw is IUInt32Property u32 && u32.UInt32Value is > 0)
                 return u32.UInt32Value;
             if (raw is IInt32Property i32 && i32.Int32Value is > 0)
                 return unchecked((uint)i32.Int32Value.Value);
-            return raw?.Value switch
+            uint? boxed = raw?.Value switch
             {
                 uint u when u > 0 => u,
                 int iv when iv > 0 => unchecked((uint)iv),
                 _ => null
             };
+            if (boxed is > 0)
+                return boxed;
         }
-        catch
+        catch { }
+
+        try
         {
-            return null;
+            uint? genericVal = props.GetProperty<IUInt32Property>(propId)?.UInt32Value;
+            if (genericVal is > 0)
+                return genericVal;
         }
+        catch { }
+
+        try
+        {
+            uint? u32Val = props.GetUInt32PropertyValue(propId);
+            if (u32Val is > 0)
+                return u32Val;
+        }
+        catch { }
+
+        try
+        {
+            int? i32Val = props.GetInt32PropertyValue(propId);
+            if (i32Val is > 0)
+                return unchecked((uint)i32Val.Value);
+        }
+        catch { }
+
+        return null;
     }
 
     private static uint? ReadFirstFeatDidFromArray(IPropertyCollection props, uint arrayPropId)
@@ -1893,12 +2212,15 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
         if (!string.IsNullOrWhiteSpace(props.Name))
             return props.Name.Trim();
 
-        if (props.GetStringInfoProperty(ActionNameStringInfoPropertyId) is { } actionSip)
-        {
-            string? actionText = ExtractStringInfoText(actionSip, weenieId, props);
-            if (!string.IsNullOrEmpty(actionText))
-                return actionText;
-        }
+        // Check explicit DDO Name (0x0000011C), Name_Qualified (0x100018AA), and ActionName (0x10001A56)
+        // via both GetStringInfoProperty and GetProperty as IStringInfoProperty so scrolls/items
+        // (e.g., 0x70005368 Scroll of Raise Dead, 0x700077E8 Scroll of Resurrection) always resolve cleanly.
+        if (TryExtractStringInfoByPropId(props, WeenieNameStringInfoPropertyId, weenieId) is { Length: > 0 } directName)
+            return directName;
+        if (TryExtractStringInfoByPropId(props, WeenieNameQualifiedStringInfoPropertyId, weenieId) is { Length: > 0 } qualName)
+            return qualName;
+        if (TryExtractStringInfoByPropId(props, ActionNameStringInfoPropertyId, weenieId) is { Length: > 0 } actionText)
+            return actionText;
 
         if (props.Properties is null)
             return null;
@@ -1924,6 +2246,38 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
         }
 
         return fallbackString;
+    }
+
+    private string? TryExtractStringInfoByPropId(IPropertyCollection props, uint propId, uint weenieId)
+    {
+        try
+        {
+            if (props.GetStringInfoProperty(propId) is { } sip)
+            {
+                string? text = ExtractStringInfoText(sip, weenieId, props);
+                if (!string.IsNullOrEmpty(text))
+                    return text;
+            }
+        }
+        catch { }
+
+        try
+        {
+            IProperty? raw = props.GetProperty(propId);
+            if (raw is IStringInfoProperty rawSip)
+            {
+                string? text = ExtractStringInfoText(rawSip, weenieId, props);
+                if (!string.IsNullOrEmpty(text))
+                    return text;
+            }
+            if (raw is IStringProperty rawSp && !string.IsNullOrWhiteSpace(rawSp.StringValue))
+                return rawSp.StringValue.Trim();
+            if (raw?.Value is string s && !string.IsNullOrWhiteSpace(s))
+                return s.Trim();
+        }
+        catch { }
+
+        return null;
     }
 
     private string? ExtractStringInfoText(IStringInfoProperty sip, uint weenieId, IPropertyCollection props)
@@ -1993,6 +2347,7 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
         var results = new List<BuildAbilityEntry>(128);
         var seenHotbarSlots = new HashSet<(int Bar1, int Slot1)>();
         var seenDirectActionDids = new HashSet<uint>();
+        ushort discoveredOwnedMetamagics = OwnedMetamagicMask;
 
         // 1. Hotbar Map (preserves exact Bar/Slot for Metamagics, scrolls & clickies)
         try
@@ -2006,18 +2361,18 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
                     if (slot is null || slot.Bar >= 20 || slot.Slot >= 10)
                         continue;
 
+                    discoveredOwnedMetamagics |= (ushort)((slot.MetamagicsOn | slot.MetamagicsOff) & (ushort)MetamagicFlags.KnownSupportedMask);
+
                     int bar1 = (int)slot.Bar + 1;
                     int slot1 = (int)slot.Slot + 1;
                     if (!seenHotbarSlots.Add((bar1, slot1)))
                         continue;
 
-                    bool isWeaponSet = slot.ShortcutType == WeaponSetShortcutType && slot.ItemIid == 0;
+                    bool isWeaponSet = slot.ShortcutType == WeaponSetShortcutType;
                     if (isWeaponSet)
                         continue;
 
-                    uint refDid = (slot.ItemIid == 0 && slot.ShortcutType != WeaponSetShortcutType)
-                        ? slot.ReferenceDid
-                        : 0u;
+                    uint refDid = slot.ReferenceDid;
                     if (refDid == 0 && slot.ItemIid == 0)
                         continue;
 
@@ -2031,6 +2386,8 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
                             ? string.Create(CultureInfo.InvariantCulture, $"Hotbar Item (B{bar1}S{slot1})")
                             : string.Create(CultureInfo.InvariantCulture, $"Hotbar Action 0x{refDid:X}"));
                     string sourceLabel = string.Create(CultureInfo.InvariantCulture, $"Bar {bar1} Slot {slot1}");
+                    bool relevant = meta?.IsHealingOrRaiseRelevant == true
+                        || HealerAbilityClassifier.IsHealingOrRaiseRelevant(name, meta?.CanBeAppliedToTheDead == true);
                     results.Add(BuildAbility(
                         BuildAbilityCategory.Hotbar,
                         name,
@@ -2041,7 +2398,9 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
                         meta?.BaseCooldownSeconds ?? 0.0,
                         meta?.SpCost ?? 0,
                         meta?.IsHarmful ?? false,
-                        meta?.IsToggle ?? false));
+                        meta?.IsToggle ?? false,
+                        relevant,
+                        meta?.AllowedMetamagicMask ?? 0));
                 }
 
                 if (Volatile.Read(ref _sessionEpoch) == startEpoch)
@@ -2059,75 +2418,45 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
         }
 
         // 2. Spellbooks (PreparedSpells + KnownSpells; keep outer spell DID for InvokeAction)
-        try
-        {
-            var spellbooks = _data.GetSpellbooks();
-            if (spellbooks is not null)
-            {
-                var preparedSet = new HashSet<uint>();
-                var spellDids = new List<uint>();
-                var seenSpells = new HashSet<uint>();
-                foreach (var book in spellbooks)
-                {
-                    if (book is null) continue;
-                    if (book.PreparedSpells is not null)
-                    {
-                        foreach (uint did in book.PreparedSpells)
-                        {
-                            if (did != 0)
-                            {
-                                preparedSet.Add(did);
-                                if (seenSpells.Add(did))
-                                    spellDids.Add(did);
-                            }
-                        }
-                    }
-                    if (book.KnownSpells is not null)
-                    {
-                        foreach (uint did in book.KnownSpells)
-                        {
-                            if (did != 0 && seenSpells.Add(did))
-                                spellDids.Add(did);
-                        }
-                    }
-                }
+        var preparedSet = new HashSet<uint>();
+        var spellDids = new HashSet<uint>();
+        CollectSpellbookDids(spellDids, preparedSet);
 
-                for (int i = 0; i < spellDids.Count; i++)
-                {
-                    uint did = spellDids[i];
-                    if (!seenDirectActionDids.Add(did))
-                        continue;
-
-                    ResolvedActionMetadata meta = ResolveActionMetadata(did);
-                    string name = !string.IsNullOrWhiteSpace(meta.Name)
-                        ? meta.Name
-                        : string.Create(CultureInfo.InvariantCulture, $"Spell 0x{did:X}");
-                    string sourceLabel = preparedSet.Contains(did) ? "Prepared Spell" : "Known Spell";
-                    results.Add(BuildAbility(
-                        BuildAbilityCategory.Spell,
-                        name,
-                        sourceLabel,
-                        0,
-                        0,
-                        did,
-                        meta.BaseCooldownSeconds,
-                        meta.SpCost,
-                        meta.IsHarmful,
-                        meta.IsToggle));
-                }
-            }
-        }
-        catch (Exception ex)
+        foreach (uint did in spellDids)
         {
-            LogErrorRateLimited("scan-build-spellbooks", ex);
+            if (!seenDirectActionDids.Add(did))
+                continue;
+
+            ResolvedActionMetadata meta = ResolveActionMetadata(did);
+            string name = !string.IsNullOrWhiteSpace(meta.Name)
+                ? meta.Name
+                : string.Create(CultureInfo.InvariantCulture, $"Spell 0x{did:X}");
+            string sourceLabel = preparedSet.Contains(did) ? "Prepared Spell" : "Known Spell";
+            results.Add(BuildAbility(
+                BuildAbilityCategory.Spell,
+                name,
+                sourceLabel,
+                0,
+                0,
+                did,
+                meta.BaseCooldownSeconds,
+                meta.SpCost,
+                meta.IsHarmful,
+                meta.IsToggle,
+                meta.IsHealingOrRaiseRelevant,
+                meta.AllowedMetamagicMask));
         }
 
         // 3. Enhancements, Epic Destinies, and Reaper Trees (resolve EnhancementCell -> Feat -> Action DID)
-        ScanEnhancementTreeGroup(SafeGetTrees(() => _data.Enhancements), "Enhancement", results, seenDirectActionDids);
-        ScanEnhancementTreeGroup(SafeGetTrees(() => _data.DestinyTrees), "Epic Destiny", results, seenDirectActionDids);
-        ScanEnhancementTreeGroup(SafeGetTrees(() => _data.ReaperTrees), "Reaper Tree", results, seenDirectActionDids);
+        var enhTrees = SafeGetTrees(() => _data.Enhancements);
+        var destinyTrees = SafeGetTrees(() => _data.DestinyTrees);
+        var reaperTrees = SafeGetTrees(() => _data.ReaperTrees);
+        ScanEnhancementTreeGroup(enhTrees, "Enhancement", results, seenDirectActionDids);
+        ScanEnhancementTreeGroup(destinyTrees, "Epic Destiny", results, seenDirectActionDids);
+        ScanEnhancementTreeGroup(reaperTrees, "Reaper Tree", results, seenDirectActionDids);
 
-        // 4. Character Build Active Usable Feats (ICharacter.Properties + live selfEntity.InstanceProperties)
+        // 4. Character Build Spells & Active Usable Feats (ICharacter.Properties + live selfEntity.InstanceProperties)
+        //    Critically harvests trained/prepared spells & feat-granted spells even when GetSpellbooks() is empty!
         try
         {
             ulong? charId = SafeGetCurrentCharacterId();
@@ -2138,14 +2467,59 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
                 await Task.WhenAll(buildDataTask, selfEntityTask).ConfigureAwait(false);
 
                 var featDids = new HashSet<uint>();
+                var buildSpellDids = new HashSet<uint>();
                 if (buildDataTask.Result?.Properties is { } charProps)
+                {
                     CollectFeatDidsFromProperties(charProps, featDids, depth: 0);
-                if (selfEntityTask.Result is { } selfEnt && !SafeIsDeleted(selfEnt) && selfEnt.InstanceProperties is { } instProps)
-                    CollectFeatDidsFromProperties(instProps, featDids, depth: 0);
+                    CollectTrainedSpellDidsFromProperties(charProps, buildSpellDids, depth: 0);
+                    discoveredOwnedMetamagics |= DetectOwnedMetamagicsFromPropertyCollection(charProps);
+                }
+                if (selfEntityTask.Result is { } selfEnt && !SafeIsDeleted(selfEnt))
+                {
+                    discoveredOwnedMetamagics |= DetectOwnedMetamagicsFromEntity(selfEnt);
+                    if (selfEnt.InstanceProperties is { } instProps)
+                    {
+                        CollectFeatDidsFromProperties(instProps, featDids, depth: 0);
+                        CollectTrainedSpellDidsFromProperties(instProps, buildSpellDids, depth: 0);
+                    }
+                }
+
+                // Also harvest spells granted by character feats (0x1000354D & 0x100087D6).
+                CollectGrantedSpellDidsFromFeats(featDids, buildSpellDids);
+
+                if (Volatile.Read(ref _sessionEpoch) == startEpoch)
+                {
+                    Volatile.Write(ref _cachedBuildSpellDids, buildSpellDids.Count == 0 ? Array.Empty<uint>() : buildSpellDids.ToArray());
+                }
+
+                foreach (uint spellDid in buildSpellDids)
+                {
+                    if (!seenDirectActionDids.Add(spellDid))
+                        continue;
+
+                    ResolvedActionMetadata meta = ResolveActionMetadata(spellDid);
+                    string name = !string.IsNullOrWhiteSpace(meta.Name)
+                        ? meta.Name
+                        : string.Create(CultureInfo.InvariantCulture, $"Spell 0x{spellDid:X}");
+                    results.Add(BuildAbility(
+                        BuildAbilityCategory.Spell,
+                        name,
+                        "Trained Spell",
+                        0,
+                        0,
+                        spellDid,
+                        meta.BaseCooldownSeconds,
+                        meta.SpCost,
+                        meta.IsHarmful,
+                        meta.IsToggle,
+                        meta.IsHealingOrRaiseRelevant,
+                        meta.AllowedMetamagicMask));
+                }
 
                 foreach (uint featDid in featDids)
                 {
                     ResolvedActionMetadata meta = ResolveActionMetadata(featDid);
+                    discoveredOwnedMetamagics |= InferOwnedMetamagicBitFromName(meta.Name);
                     bool isUsableActive = meta.IsActive
                         || meta.ResolvedActionDid != featDid
                         || meta.BaseCooldownSeconds > 0.0
@@ -2169,13 +2543,20 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
                         meta.BaseCooldownSeconds,
                         meta.SpCost,
                         meta.IsHarmful,
-                        meta.IsToggle));
+                        meta.IsToggle,
+                        meta.IsHealingOrRaiseRelevant,
+                        meta.AllowedMetamagicMask));
                 }
             }
         }
         catch (Exception ex)
         {
             LogErrorRateLimited("scan-build-feats", ex);
+        }
+
+        if (Volatile.Read(ref _sessionEpoch) == startEpoch && discoveredOwnedMetamagics != 0)
+        {
+            MergeOwnedMetamagics(discoveredOwnedMetamagics);
         }
 
         results.Sort((a, b) =>
@@ -2252,7 +2633,9 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
                         meta.BaseCooldownSeconds,
                         meta.SpCost,
                         meta.IsHarmful,
-                        meta.IsToggle));
+                        meta.IsToggle,
+                        meta.IsHealingOrRaiseRelevant,
+                        meta.AllowedMetamagicMask));
                 }
             }
         }
@@ -2345,6 +2728,103 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
         }
     }
 
+    private void CollectGrantedSpellDidsFromFeats(HashSet<uint> featDids, HashSet<uint> targetSpells)
+    {
+        foreach (uint featDid in featDids)
+        {
+            try
+            {
+                IPropertyCollection? props = _data.GetWeenieProperties(featDid);
+                if (props is null) continue;
+
+                // Only extract standalone granted spells when the feat itself isn't already an active SLA
+                // (active SLAs like Rejuvenation Cocoon / Renewal / Healing Pillar are cast via their outer Feat DID!).
+                bool isActiveFeat = TryReadBoolWeenieProp(props, ActionIsActivePropertyId) == true;
+                if (isActiveFeat)
+                    continue;
+
+                if (ReadPropertyIdRef(props, FeatGrantedSpellPropertyId) is > 0 and uint directSpell)
+                    targetSpells.Add(directSpell);
+
+                IArrayProperty? arr = props.GetArrayProperty(FeatGrantedSpellsArrayPropertyId);
+                if (arr?.Properties is not null)
+                {
+                    foreach (var item in arr.Properties)
+                    {
+                        if (item is null) continue;
+                        if (ExtractDidFromProperty(item) is > 0 and uint arrSpell)
+                            targetSpells.Add(arrSpell);
+                    }
+                }
+            }
+            catch
+            {
+                // Best-effort feat granted spell discovery.
+            }
+        }
+    }
+
+    private static void CollectTrainedSpellDidsFromProperties(IPropertyCollection props, HashSet<uint> target, int depth)
+    {
+        if (props?.Properties is null || depth > 5)
+            return;
+
+        foreach (var prop in props.Properties)
+        {
+            if (prop is null) continue;
+            uint pid = prop.PropertyId;
+
+            if (pid is AdvancementSpellPropertyId or AdvancementGrsSpellTrainedPropertyId or StartingSpellPreparedEntryPropertyId)
+            {
+                if (prop is IArrayProperty subArr)
+                {
+                    CollectAllDidsInSpellArray(subArr, target, depth + 1);
+                }
+                else if (ExtractDidFromProperty(prop) is > 0 and uint spellDid)
+                {
+                    target.Add(spellDid);
+                }
+            }
+            else if (pid == AdvancementSpellArrayPropertyId)
+            {
+                if (prop is IArrayProperty arr)
+                    CollectAllDidsInSpellArray(arr, target, depth + 1);
+                else if (ExtractDidFromProperty(prop) is > 0 and uint spellDid)
+                    target.Add(spellDid);
+            }
+            else if (prop is IArrayProperty nested && depth < 4)
+            {
+                CollectTrainedSpellDidsFromProperties(nested, target, depth + 1);
+            }
+        }
+    }
+
+    private static void CollectAllDidsInSpellArray(IArrayProperty arr, HashSet<uint> target, int depth)
+    {
+        if (arr.Properties is null || depth > 6)
+            return;
+
+        foreach (var item in arr.Properties)
+        {
+            if (item is null) continue;
+            if (item is IArrayProperty nested)
+            {
+                uint? direct = ReadPropertyIdRef(nested, AdvancementSpellPropertyId)
+                    ?? ReadPropertyIdRef(nested, AdvancementGrsSpellTrainedPropertyId)
+                    ?? ReadPropertyIdRef(nested, StartingSpellPreparedEntryPropertyId)
+                    ?? ReadPropertyIdRef(nested, SpellPropertyId);
+                if (direct is > 0)
+                    target.Add(direct.Value);
+                else
+                    CollectAllDidsInSpellArray(nested, target, depth + 1);
+            }
+            else if (ExtractDidFromProperty(item) is > 0 and uint did)
+            {
+                target.Add(did);
+            }
+        }
+    }
+
     private static BuildAbilityEntry BuildAbility(
         BuildAbilityCategory category,
         string name,
@@ -2355,7 +2835,9 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
         double baseCooldownSeconds,
         int spCost,
         bool isHarmful,
-        bool isToggle)
+        bool isToggle,
+        bool isHealingOrRaiseRelevant = false,
+        ushort allowedMetamagicMask = 0)
     {
         string cleanName = (name ?? "").Trim();
         string cleanSource = (sourceLabel ?? "").Trim();
@@ -2377,7 +2859,11 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
             spCost,
             isHarmful,
             isToggle,
-            searchText);
+            searchText)
+        {
+            IsHealingOrRaiseRelevant = isHealingOrRaiseRelevant || HealerAbilityClassifier.IsHealingOrRaiseRelevant(cleanName, false),
+            AllowedMetamagicMask = allowedMetamagicMask
+        };
     }
 
     internal static BuildAbilityEntry[] FilterBuildAbilities(
@@ -2398,7 +2884,7 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
         for (int i = 0; i < all.Length; i++)
         {
             var item = all[i];
-            if (nonHarmfulOnly && item.IsHarmful)
+            if (nonHarmfulOnly && item.IsHarmful && !item.IsHealingOrRaiseRelevant)
                 continue;
 
             if (categoryFilter > 0)
@@ -2584,9 +3070,9 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
         if (member.IsTrulyDead && member.IsRaiseWarded)
             return $"{member.Name} (resurrect warded)";
 
-        if (!member.IsTrulyDead && member.IsHealBlocked)
+        if (!member.IsTrulyDead && !CanHealMemberLocked(member))
             return member.IsUndeadForm
-                ? $"{member.Name} (undead / positive heal blocked)"
+                ? $"{member.Name} (undead / no negative heal configured)"
                 : $"{member.Name} (positive heal blocked)";
 
         if (member.IsTrulyDead && _raiseLockout.IsLockedOut(member.Id, now))
@@ -2632,21 +3118,45 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
                 continue;
 
             ResolvedActionMetadata? meta = ResolveMetadataForEntry(entry);
-            QuickCastReadiness readiness = _cooldownTracker.Evaluate(entry, meta, _prevSelfSp, now);
-            string label = entry.FormatLabel();
+            string label = ResolveEntryDisplayName(entry);
 
+            // Positive / Negative (Undead) / Repair (Construct) / Universal heal channel routing.
+            if (!isRaise)
+            {
+                HealChannel effectiveChannel = HealerAbilityClassifier.ResolveEffectiveChannel(entry, meta?.Name);
+                if (!HealerAbilityClassifier.CanMemberReceiveChannel(member, effectiveChannel))
+                {
+                    unavailableReasons.Add($"{label} ({HealerAbilityClassifier.DescribeIncompatibility(member, effectiveChannel)})");
+                    continue;
+                }
+            }
+
+            QuickCastReadiness readiness = _cooldownTracker.Evaluate(entry, meta, _prevSelfSp, now);
             if (!readiness.IsReady)
             {
                 unavailableReasons.Add($"{label} ({readiness.FormatBadge()})");
                 continue;
             }
 
+            MaskEffectiveMetamagics(entry.MetamagicsOn, entry.MetamagicsOff, out ushort effectiveOn, out ushort effectiveOff);
+            bool hasMetamagicOverride = (effectiveOn | effectiveOff) != 0;
+
             bool ok = false;
+            bool usedHotbarCast = false;
+            int invokedBar1 = entry.Hotbar;
+            int invokedSlot1 = entry.Slot;
+
             if (entry.IsHotbar)
             {
+                if (hasMetamagicOverride)
+                {
+                    TrySyncHotbarSlotMetamagics((uint)(entry.Hotbar - 1), (uint)(entry.Slot - 1), effectiveOn, effectiveOff);
+                }
+
                 try
                 {
                     ok = _data.InvokeHotbar((uint)(entry.Hotbar - 1), (uint)(entry.Slot - 1), member.Id);
+                    usedHotbarCast = ok;
                 }
                 catch (Exception ex)
                 {
@@ -2655,14 +3165,33 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
             }
             else if (entry.IsDirectAction)
             {
-                try
+                if (hasMetamagicOverride
+                    && TryResolveOrBindMetamagicHotbarSlot(entry.ActionDid, effectiveOn, effectiveOff, out uint boundBar0, out uint boundSlot0))
                 {
-                    _data.InvokeAction(entry.ActionDid, member.Id);
-                    ok = true;
+                    try
+                    {
+                        ok = _data.InvokeHotbar(boundBar0, boundSlot0, member.Id);
+                        usedHotbarCast = ok;
+                        invokedBar1 = (int)boundBar0 + 1;
+                        invokedSlot1 = (int)boundSlot0 + 1;
+                    }
+                    catch (Exception ex)
+                    {
+                        LogErrorRateLimited("invoke-hotbar-mm", ex);
+                    }
                 }
-                catch (Exception ex)
+
+                if (!ok)
                 {
-                    LogErrorRateLimited("invoke-action", ex);
+                    try
+                    {
+                        _data.InvokeAction(entry.ActionDid, member.Id);
+                        ok = true;
+                    }
+                    catch (Exception ex)
+                    {
+                        LogErrorRateLimited("invoke-action", ex);
+                    }
                 }
             }
 
@@ -2673,20 +3202,61 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
             }
 
             RecordSelfCast(now);
-            if (isRaise)
-                RecordRaiseAttemptLocked(member.Id, now);
 
-            double cdToRecord = entry.CooldownSeconds > 0.0
-                ? entry.CooldownSeconds
-                : (meta?.BaseCooldownSeconds ?? 0.0);
             uint entryDid = entry.ActionDid > 0
                 ? entry.ActionDid
                 : (entry.IsHotbar && hotbarMap.TryGetValue((entry.Hotbar, entry.Slot), out uint mappedDid) ? mappedDid : 0u);
+
+            bool requiresEquipChain = usedHotbarCast && meta?.RequiresEquipBeforeUse == true;
+            if (requiresEquipChain)
+            {
+                var slotKey = (invokedBar1, invokedSlot1);
+                bool alreadyPrimed = _equippedHotbarPrimed.TryGetValue(slotKey, out var primed)
+                    && (now - primed.PrimedAt) <= EquipHotbarPrimeWindowSeconds;
+
+                if (!alreadyPrimed)
+                {
+                    // Press #1 on an equippable scroll/wand only equips into main hand:
+                    // do NOT record premature raise lockout or fake 6s local cooldown; instead
+                    // chain a single guarded follow-up cast ~350ms later!
+                    long token = Interlocked.Increment(ref _equipChainSeq);
+                    _equippedHotbarPrimed[slotKey] = (now, token);
+                    ScheduleEquipScrollFollowUpCast(
+                        Volatile.Read(ref _sessionEpoch),
+                        invokedBar1,
+                        invokedSlot1,
+                        member.Id,
+                        isRaise,
+                        entry.CooldownSeconds,
+                        entryDid,
+                        meta!,
+                        token);
+
+                    PublishQuickCastReadinessLocked(now);
+                    string equipRank = chain.Length > 1 ? $"#{i + 1} " : "";
+                    summary = $"{kind} ({equipRank}{label}) -> {member.Name} [equip+cast]";
+                    _lastTargetStatus = summary;
+                    if (_settings.PluginEnabled)
+                    {
+                        _state.SetNotice($"{kind.ToUpperInvariant()}: {member.Name}", $"{equipRank}{label} • Equipping & casting", 1.5, now);
+                        EvaluateLocked(now);
+                    }
+                    return true;
+                }
+
+                // Manual double-tap press #2: consume primed state so pending 350ms follow-up skips cleanly.
+                _equippedHotbarPrimed.Remove(slotKey);
+            }
+
+            if (isRaise)
+                RecordRaiseAttemptLocked(member.Id, now);
+
+            double cdToRecord = ResolveLocalCooldownAfterCast(entry, meta);
             if (cdToRecord > 0.0)
             {
                 _cooldownTracker.RecordLocalUse(
-                    entry.IsHotbar ? entry.Hotbar : 0,
-                    entry.IsHotbar ? entry.Slot : 0,
+                    usedHotbarCast ? invokedBar1 : 0,
+                    usedHotbarCast ? invokedSlot1 : 0,
                     entryDid,
                     cdToRecord,
                     now);
@@ -2717,6 +3287,381 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
             EvaluateLocked(now);
         }
         return false;
+    }
+
+    private static double ResolveLocalCooldownAfterCast(QuickCastEntry entry, ResolvedActionMetadata? meta)
+    {
+        if (entry.CooldownSeconds > 0.0)
+            return entry.CooldownSeconds;
+        if (meta is { CooldownTimerPropIds.Length: > 0 })
+            return ServerTimerDispatchDebounceSeconds;
+        return meta?.BaseCooldownSeconds ?? 0.0;
+    }
+
+    private void ScheduleEquipScrollFollowUpCast(
+        int startEpoch,
+        int bar1,
+        int slot1,
+        ulong targetId,
+        bool isRaise,
+        double userCooldownOverride,
+        uint entryDid,
+        ResolvedActionMetadata meta,
+        long token)
+    {
+        int delayMs = Math.Clamp(FollowUpEquipCastDelayMs, 10, 2000);
+        uint[] timerProps = meta.CooldownTimerPropIds ?? Array.Empty<uint>();
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(delayMs).ConfigureAwait(false);
+                if (_disposed || Volatile.Read(ref _sessionEpoch) != startEpoch)
+                    return;
+
+                bool stillPending;
+                lock (_gate)
+                {
+                    if (_disposed || Volatile.Read(ref _sessionEpoch) != startEpoch)
+                        return;
+                    stillPending = _equippedHotbarPrimed.TryGetValue((bar1, slot1), out var p) && p.ChainToken == token;
+                }
+                if (!stillPending)
+                    return;
+
+                // Check if press #1 already triggered the server scroll cooldown (item was already equipped in hand).
+                bool alreadyOnServerCooldown = false;
+                if (timerProps.Length > 0)
+                {
+                    IEntity? selfEnt = await SafeGetCurrentCharacterAsync().ConfigureAwait(false);
+                    if (_disposed || Volatile.Read(ref _sessionEpoch) != startEpoch)
+                        return;
+                    if (selfEnt is not null && !SafeIsDeleted(selfEnt))
+                    {
+                        await SafeHydrateEntityWithStatusAsync(selfEnt, timerProps).ConfigureAwait(false);
+                        double serverTs = SafeGetServerTimestamp();
+                        if (serverTs > 0.0)
+                        {
+                            for (int i = 0; i < timerProps.Length; i++)
+                            {
+                                double? expiry = TryReadEntityCooldownTimerSeconds(selfEnt, timerProps[i]);
+                                if (expiry.HasValue && expiry.Value > serverTs + 0.05)
+                                {
+                                    alreadyOnServerCooldown = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                bool castSent = alreadyOnServerCooldown;
+                if (!alreadyOnServerCooldown)
+                {
+                    // Re-verify token hasn't been consumed by a manual double-tap while awaiting hydration.
+                    lock (_gate)
+                    {
+                        if (_disposed || Volatile.Read(ref _sessionEpoch) != startEpoch)
+                            return;
+                        if (!_equippedHotbarPrimed.TryGetValue((bar1, slot1), out var p) || p.ChainToken != token)
+                            return;
+                        _equippedHotbarPrimed.Remove((bar1, slot1));
+                    }
+
+                    try
+                    {
+                        castSent = _data.InvokeHotbar((uint)(bar1 - 1), (uint)(slot1 - 1), targetId);
+                    }
+                    catch (Exception ex)
+                    {
+                        LogErrorRateLimited("invoke-hotbar-followup", ex);
+                    }
+                }
+                else
+                {
+                    lock (_gate)
+                    {
+                        if (_equippedHotbarPrimed.TryGetValue((bar1, slot1), out var p) && p.ChainToken == token)
+                            _equippedHotbarPrimed.Remove((bar1, slot1));
+                    }
+                }
+
+                if (castSent)
+                {
+                    double now = Now;
+                    RecordSelfCast(now);
+                    lock (_gate)
+                    {
+                        if (_disposed || Volatile.Read(ref _sessionEpoch) != startEpoch)
+                            return;
+                        if (isRaise)
+                            RecordRaiseAttemptLocked(targetId, now);
+                        double cd = userCooldownOverride > 0.0
+                            ? userCooldownOverride
+                            : (timerProps.Length > 0 ? ServerTimerDispatchDebounceSeconds : meta.BaseCooldownSeconds);
+                        if (cd > 0.0)
+                        {
+                            _cooldownTracker.RecordLocalUse(bar1, slot1, entryDid, cd, now);
+                            if (meta.ResolvedActionDid > 0 && meta.ResolvedActionDid != entryDid)
+                                _cooldownTracker.RecordLocalUse(0, 0, meta.ResolvedActionDid, cd, now);
+                        }
+                        PublishQuickCastReadinessLocked(now);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                LogErrorRateLimited("equip-followup", ex);
+            }
+        });
+    }
+
+    private void TrySyncHotbarSlotMetamagics(uint bar0, uint slot0, ushort effectiveOn, ushort effectiveOff)
+    {
+        try
+        {
+            var slots = _data.GetHotbarMap();
+            if (slots is null)
+                return;
+
+            IHotbarSlot? match = null;
+            for (int i = 0; i < slots.Length; i++)
+            {
+                var s = slots[i];
+                if (s is not null && s.Bar == bar0 && s.Slot == slot0)
+                {
+                    match = s;
+                    break;
+                }
+            }
+
+            if (match is null || match.ShortcutType == WeaponSetShortcutType || match.ReferenceDid == 0)
+                return;
+
+            ushort desiredOn = (ushort)((match.MetamagicsOn & ~effectiveOff) | effectiveOn);
+            ushort desiredOff = (ushort)((match.MetamagicsOff & ~effectiveOn) | effectiveOff);
+            if (desiredOn != match.MetamagicsOn || desiredOff != match.MetamagicsOff)
+            {
+                if (_data.SetHotbarShortcut(bar0, slot0, match.ShortcutType, match.ReferenceDid, desiredOn, desiredOff))
+                    _lastHotbarMapRefreshAt = double.NegativeInfinity;
+            }
+        }
+        catch (Exception ex)
+        {
+            LogErrorRateLimited("sync-hotbar-mm", ex);
+        }
+    }
+
+    private bool TryResolveOrBindMetamagicHotbarSlot(
+        uint actionDid,
+        ushort effectiveOn,
+        ushort effectiveOff,
+        out uint bar0,
+        out uint slot0)
+    {
+        bar0 = 0;
+        slot0 = 0;
+        if (actionDid == 0)
+            return false;
+
+        try
+        {
+            var slots = _data.GetHotbarMap();
+            var occupied = new Dictionary<(uint Bar0, uint Slot0), IHotbarSlot>(slots?.Length ?? 0);
+            ushort touchedMask = (ushort)(effectiveOn | effectiveOff);
+
+            if (slots is not null)
+            {
+                for (int i = 0; i < slots.Length; i++)
+                {
+                    var s = slots[i];
+                    if (s is null || s.Bar >= 20 || s.Slot >= 10)
+                        continue;
+
+                    if (s.ShortcutType != 0 || s.ReferenceDid != 0 || s.ItemIid != 0)
+                        occupied[(s.Bar, s.Slot)] = s;
+
+                    // Reuse an existing matching spell/action shortcut if its metamagics already match.
+                    if (s.ShortcutType == 1u
+                        && s.ReferenceDid == actionDid
+                        && (s.MetamagicsOn & touchedMask) == effectiveOn
+                        && (s.MetamagicsOff & touchedMask) == effectiveOff)
+                    {
+                        bar0 = s.Bar;
+                        slot0 = s.Slot;
+                        return true;
+                    }
+                }
+            }
+
+            // Reuse a previously plugin-bound slot for this action if it's still empty or still holds this action.
+            if (_pluginBoundMetamagicSlots.TryGetValue(actionDid, out var existingBound))
+            {
+                bool canReuse = !occupied.TryGetValue(existingBound, out var occ)
+                    || (occ.ShortcutType == 1u && occ.ReferenceDid == actionDid);
+                if (canReuse && _data.SetHotbarShortcut(existingBound.Bar0, existingBound.Slot0, 1u, actionDid, effectiveOn, effectiveOff))
+                {
+                    bar0 = existingBound.Bar0;
+                    slot0 = existingBound.Slot0;
+                    _lastHotbarMapRefreshAt = double.NegativeInfinity;
+                    return true;
+                }
+                _pluginBoundMetamagicSlots.Remove(actionDid);
+            }
+
+            // Never clobber a slot bound to another plugin-managed spell earlier in the same client frame.
+            HashSet<(uint Bar0, uint Slot0)>? reservedOther = null;
+            if (_pluginBoundMetamagicSlots.Count > 0)
+            {
+                reservedOther = new HashSet<(uint Bar0, uint Slot0)>(_pluginBoundMetamagicSlots.Count);
+                foreach (var kv in _pluginBoundMetamagicSlots)
+                {
+                    if (kv.Key != actionDid)
+                        reservedOther.Add(kv.Value);
+                }
+            }
+
+            // Scan backwards from Bar 20 Slot 10 (Bar 19, Slot 9 down to Bar 0, Slot 0) for a free empty slot.
+            for (int b = 19; b >= 0; b--)
+            {
+                for (int sl = 9; sl >= 0; sl--)
+                {
+                    var slotCoord = ((uint)b, (uint)sl);
+                    if (occupied.ContainsKey(slotCoord) || (reservedOther is not null && reservedOther.Contains(slotCoord)))
+                        continue;
+
+                    if (_data.SetHotbarShortcut((uint)b, (uint)sl, 1u, actionDid, effectiveOn, effectiveOff))
+                    {
+                        bar0 = (uint)b;
+                        slot0 = (uint)sl;
+                        _pluginBoundMetamagicSlots[actionDid] = (bar0, slot0);
+                        _lastHotbarMapRefreshAt = double.NegativeInfinity;
+                        return true;
+                    }
+                    return false;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            LogErrorRateLimited("bind-mm-hotbar", ex);
+        }
+
+        return false;
+    }
+
+    internal bool PinActionToFreeHotbarSlot(
+        uint actionDid,
+        ushort requestedOn,
+        ushort requestedOff,
+        out int bar1,
+        out int slot1,
+        out string statusMessage)
+    {
+        bar1 = 0;
+        slot1 = 0;
+        if (actionDid == 0)
+        {
+            statusMessage = "Cannot pin an unconfigured action to a hotbar slot.";
+            return false;
+        }
+
+        MaskEffectiveMetamagics(requestedOn, requestedOff, out ushort effectiveOn, out ushort effectiveOff);
+
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                statusMessage = "Engine stopped.";
+                return false;
+            }
+
+            if (TryResolveOrBindMetamagicHotbarSlot(actionDid, effectiveOn, effectiveOff, out uint b0, out uint s0))
+            {
+                bar1 = (int)b0 + 1;
+                slot1 = (int)s0 + 1;
+                statusMessage = string.Create(CultureInfo.InvariantCulture, $"Pinned action to Bar {bar1} Slot {slot1}. Click Save to persist.");
+                return true;
+            }
+        }
+
+        statusMessage = "No free hotbar slot available (or SetHotbarShortcut declined).";
+        return false;
+    }
+
+    private void MergeOwnedMetamagics(ushort mask)
+    {
+        if (mask == 0)
+            return;
+        int masked = mask & (ushort)MetamagicFlags.KnownSupportedMask;
+        int initial, updated;
+        do
+        {
+            initial = Volatile.Read(ref _ownedMetamagicMaskBits);
+            updated = initial | masked;
+            if (updated == initial)
+                return;
+        }
+        while (Interlocked.CompareExchange(ref _ownedMetamagicMaskBits, updated, initial) != initial);
+    }
+
+    private ushort DetectOwnedMetamagicsFromEntity(IEntity ent)
+    {
+        ushort mask = 0;
+        for (int i = 0; i < MetamagicCatalog.All.Length; i++)
+        {
+            var desc = MetamagicCatalog.All[i];
+            if (TryReadSignedIntProperty(TryGetEntityProperty(ent, desc.AcquisitionPropertyId)) is > 0)
+                mask |= (ushort)desc.Flag;
+        }
+
+        if (ent.InstanceProperties is { } instProps)
+            mask |= DetectOwnedMetamagicsFromPropertyCollection(instProps);
+
+        return mask;
+    }
+
+    private static ushort DetectOwnedMetamagicsFromPropertyCollection(IPropertyCollection props)
+    {
+        ushort mask = 0;
+        for (int i = 0; i < MetamagicCatalog.All.Length; i++)
+        {
+            var desc = MetamagicCatalog.All[i];
+            if (TryReadPositiveIntWeenieProp(props, desc.AcquisitionPropertyId) is > 0
+                || TryReadBoolWeenieProp(props, desc.AcquisitionPropertyId) == true)
+            {
+                mask |= (ushort)desc.Flag;
+            }
+        }
+
+        try
+        {
+            IProperty? acqRaw = props.GetProperty(MetamagicCatalog.MetamagicAcquisitionArrayPropertyId);
+            if (acqRaw is IUInt32Property u32 && u32.UInt32Value is > 0)
+                mask |= unchecked((ushort)(u32.UInt32Value.Value & (ushort)MetamagicFlags.KnownSupportedMask));
+            else if (acqRaw is IInt32Property i32 && i32.Int32Value is > 0)
+                mask |= unchecked((ushort)(i32.Int32Value.Value & (ushort)MetamagicFlags.KnownSupportedMask));
+        }
+        catch { }
+
+        return mask;
+    }
+
+    private static ushort InferOwnedMetamagicBitFromName(string? featName)
+    {
+        if (string.IsNullOrWhiteSpace(featName))
+            return 0;
+        string lower = featName.Trim().ToLowerInvariant();
+        if (lower.Contains("empower healing", StringComparison.Ordinal)) return (ushort)MetamagicFlags.EmpowerHeal;
+        if (lower.Contains("quicken spell", StringComparison.Ordinal) || lower == "quicken") return (ushort)MetamagicFlags.Quicken;
+        if (lower.Contains("maximize spell", StringComparison.Ordinal) || lower == "maximize") return (ushort)MetamagicFlags.Maximize;
+        if (lower.Contains("empower spell", StringComparison.Ordinal) || lower == "empower") return (ushort)MetamagicFlags.Empower;
+        if (lower.Contains("extend spell", StringComparison.Ordinal) || lower == "extend") return (ushort)MetamagicFlags.Extend;
+        if (lower.Contains("enlarge spell", StringComparison.Ordinal) || lower == "enlarge") return (ushort)MetamagicFlags.Enlarge;
+        if (lower.Contains("intensify spell", StringComparison.Ordinal) || lower == "intensify") return (ushort)MetamagicFlags.Intensify;
+        if (lower.Contains("accelerate spell", StringComparison.Ordinal) || lower == "accelerate") return (ushort)MetamagicFlags.Accelerate;
+        return 0;
     }
 
     private async Task TriggerTickAsync()
@@ -2987,8 +3932,8 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
         }
 
         // Wave 2: gather all distinct non-null !IsDeleted entities and hydrate all 7 properties concurrently!
-        // For selfEntity only, also include distinct cooldown timer & charge property IDs of configured Quick-Cast entries.
-        uint[] selfProps = CollectSelfQuickCastHydrationPropIds(settings, out uint[] timerPropIds, out uint[] chargePropIds);
+        // For selfEntity only, also include distinct cooldown timer, charge, & metamagic acquisition property IDs.
+        uint[] selfProps = CollectSelfQuickCastHydrationPropIds(settings, out uint[] timerPropIds, out uint[] chargePropIds, out bool hydrateMetamagics);
 
         var distinctEntities = new Dictionary<ulong, IEntity>(entityTasks.Count + 1);
         if (selfEntity is not null && !SafeIsDeleted(selfEntity))
@@ -3038,6 +3983,7 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
         double serverTimestamp = 0.0;
         Dictionary<uint, double>? selfCooldownExpiries = null;
         Dictionary<uint, int?>? selfChargeObservations = null;
+        ushort? observedOwnedMetamagicMask = null;
 
         // Re-check !IsDeleted strictly AFTER awaiting Wave 2 UpdateProperties.
         bool hasLiveSelf = selfEntity is not null && !SafeIsDeleted(selfEntity);
@@ -3045,6 +3991,10 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
 
         if (hasLiveSelf)
         {
+            if (hydrateMetamagics && selfHydrationSucceeded)
+            {
+                observedOwnedMetamagicMask = DetectOwnedMetamagicsFromEntity(selfEntity!);
+            }
             if (timerPropIds.Length > 0 || chargePropIds.Length > 0)
             {
                 serverTimestamp = SafeGetServerTimestamp();
@@ -3054,7 +4004,7 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
                     for (int t = 0; t < timerPropIds.Length; t++)
                     {
                         uint tid = timerPropIds[t];
-                        double? expiry = TryReadDoubleProperty(TryGetEntityProperty(selfEntity!, tid));
+                        double? expiry = TryReadEntityCooldownTimerSeconds(selfEntity!, tid);
                         selfCooldownExpiries[tid] = expiry ?? 0.0;
                     }
                 }
@@ -3202,19 +4152,25 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
             serverTimestamp,
             selfHydrationSucceeded,
             selfCooldownExpiries,
-            selfChargeObservations);
+            selfChargeObservations,
+            observedOwnedMetamagicMask);
     }
 
     private uint[] CollectSelfQuickCastHydrationPropIds(
         Settings settings,
         out uint[] timerPropIds,
-        out uint[] chargePropIds)
+        out uint[] chargePropIds,
+        out bool hydrateMetamagics)
     {
         HashSet<uint>? timers = null;
         HashSet<uint>? charges = null;
+        bool needsMetamagics = false;
 
         void AddForEntry(QuickCastEntry? entry)
         {
+            if (entry is not null && (entry.MetamagicsOn | entry.MetamagicsOff) != 0)
+                needsMetamagics = true;
+
             ResolvedActionMetadata? meta = ResolveMetadataForEntry(entry);
             if (meta is null) return;
             if (meta.CooldownTimerPropIds is { Length: > 0 } tids)
@@ -3253,13 +4209,21 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
 
         timerPropIds = timers is { Count: > 0 } ? timers.ToArray() : Array.Empty<uint>();
         chargePropIds = charges is { Count: > 0 } ? charges.ToArray() : Array.Empty<uint>();
+        bool shouldHydrateMetamagics = needsMetamagics || Volatile.Read(ref _ownedMetamagicsHydrated) == 0;
+        hydrateMetamagics = shouldHydrateMetamagics;
 
-        if (timerPropIds.Length == 0 && chargePropIds.Length == 0)
+        if (timerPropIds.Length == 0 && chargePropIds.Length == 0 && !shouldHydrateMetamagics)
             return HydratedEntityProps;
 
         var combined = new HashSet<uint>(HydratedEntityProps);
         for (int i = 0; i < timerPropIds.Length; i++) combined.Add(timerPropIds[i]);
         for (int i = 0; i < chargePropIds.Length; i++) combined.Add(chargePropIds[i]);
+        if (shouldHydrateMetamagics)
+        {
+            for (int i = 0; i < MetamagicCatalog.All.Length; i++)
+                combined.Add(MetamagicCatalog.All[i].AcquisitionPropertyId);
+            combined.Add(MetamagicCatalog.MetamagicAcquisitionArrayPropertyId);
+        }
         return combined.ToArray();
     }
 
@@ -3608,19 +4572,63 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
         return new EntityHydratedHints(lifeStateRaw, hasSoulstone, incapBonus, posMult, negMult, repMult, resurrectWarded);
     }
 
+    private double? TryReadEntityCooldownTimerSeconds(IEntity ent, uint timerPropId)
+    {
+        if (TryReadDoubleProperty(TryGetEntityProperty(ent, timerPropId)) is { } direct)
+            return direct;
+
+        double? fromInstance = TryReadNumericFromPropertyCollection(ent.InstanceProperties, timerPropId);
+        if (fromInstance.HasValue)
+            return fromInstance;
+
+        return TryReadNumericFromPropertyCollection(ent.DetailedProperties, timerPropId);
+    }
+
+    private static double? TryReadNumericFromPropertyCollection(IPropertyCollection? props, uint propId)
+    {
+        if (props is null) return null;
+
+        try { if (props.GetDoublePropertyValue(propId) is double dv && double.IsFinite(dv)) return dv; } catch { }
+        try { if (props.GetFloatPropertyValue(propId) is float fv && float.IsFinite(fv)) return fv; } catch { }
+        try { if (props.GetInt64PropertyValue(propId) is long lv) return lv; } catch { }
+        try { if (props.GetInt32PropertyValue(propId) is int iv) return iv; } catch { }
+        try { if (props.GetUInt32PropertyValue(propId) is uint uv) return uv; } catch { }
+        return null;
+    }
+
     private IProperty? TryGetEntityProperty(IEntity ent, uint propertyId)
     {
         try
         {
-            return ent.GetProperty(propertyId)
-                ?? ent.InstanceProperties?.GetProperty(propertyId)
-                ?? ent.DetailedProperties?.GetProperty(propertyId);
+            if (ent.GetProperty(propertyId) is { } direct)
+                return direct;
         }
         catch (Exception ex)
         {
             LogErrorRateLimited("get-entity-prop", ex);
-            return null;
         }
+
+        try
+        {
+            if (ent.InstanceProperties?.GetProperty(propertyId) is { } inst)
+                return inst;
+        }
+        catch (Exception ex)
+        {
+            LogErrorRateLimited("get-entity-inst-prop", ex);
+        }
+
+        try
+        {
+            if (ent.DetailedProperties?.GetProperty(propertyId) is { } detail)
+                return detail;
+        }
+        catch (Exception ex)
+        {
+            LogErrorRateLimited("get-entity-detail-prop", ex);
+        }
+
+        return null;
     }
 
     private int? TryReadLifeStateProperty(IEntity ent)
@@ -3939,6 +4947,13 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
         }
         _prevSelfSp = world.SelfSpellPoints;
 
+        if (world.ObservedOwnedMetamagicMask is ushort mmMask)
+        {
+            Volatile.Write(ref _ownedMetamagicsHydrated, 1);
+            if (mmMask != 0)
+                MergeOwnedMetamagics(mmMask);
+        }
+
         _cooldownTracker.UpdateServerSnapshot(
             world.ServerTimestamp,
             world.SelfCooldownExpiries,
@@ -4001,7 +5016,7 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
                 ? "Waiting for character login"
                 : "";
 
-        AlertBannerView view = _state.Evaluate(current, _settings, now, statusLine, _lastTargetStatus, _inTown, IsMemberMutedLocked);
+        AlertBannerView view = _state.Evaluate(current, _settings, now, statusLine, _lastTargetStatus, _inTown, IsMemberMutedLocked, CanHealMemberLocked);
 
         if (_settings.PluginEnabled
             && (view.Severity is BannerSeverity.LowHp or BannerSeverity.CriticalDown || view.AlertPlayerId.HasValue))
@@ -4023,7 +5038,9 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
                 {
                     var target = current.FirstOrDefault(m => m.Id == alertId);
                     if (target is not null
-                        && target.IsActionableTarget
+                        && target.Connected
+                        && !target.IsOutOfRange
+                        && CanHealMemberLocked(target)
                         && !(target.IsTrulyDead && _raiseLockout.IsLockedOut(target.Id, now)))
                     {
                         int recoverAt = Math.Min(100, _settings.HpThresholdPercent + _settings.RecoveryHysteresisPercent);
@@ -4473,13 +5490,14 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
     {
         skippedReasons = null;
         WatchedMemberSnapshot[] current = _members;
-        AlertBannerView view = _state.Evaluate(current, _settings, now, targetingStatus: _lastTargetStatus, inTown: _inTown, isMuted: IsMemberMutedLocked);
+        AlertBannerView view = _state.Evaluate(current, _settings, now, targetingStatus: _lastTargetStatus, inTown: _inTown, isMuted: IsMemberMutedLocked, isHealCompatible: CanHealMemberLocked);
         var watched = HealerState.FilterWatched(current, _settings, IsMemberMutedLocked);
 
         bool IsEligible(WatchedMemberSnapshot m) =>
             m.Connected
             && m.Id != 0
-            && m.IsActionableTarget
+            && !m.IsOutOfRange
+            && CanHealMemberLocked(m)
             && !(m.IsTrulyDead && _raiseLockout.IsLockedOut(m.Id, now));
 
         for (int i = 0; i < watched.Count; i++)

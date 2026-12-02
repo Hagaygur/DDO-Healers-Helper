@@ -44,6 +44,7 @@
     <Compile Include="../src/HealerState.cs" Link="Shared/HealerState.cs" />
     <Compile Include="../src/BannerPresentation.cs" Link="Shared/BannerPresentation.cs" />
     <Compile Include="../src/StatusHudPresentation.cs" Link="Shared/StatusHudPresentation.cs" />
+    <Compile Include="../src/DynamicTextFitter.cs" Link="Shared/DynamicTextFitter.cs" />
   </ItemGroup>
 
   <Target Name="CheckDh5Sdk" BeforeTargets="ResolveAssemblyReferences">

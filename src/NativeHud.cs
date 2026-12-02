@@ -2,6 +2,7 @@ using System;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
@@ -363,5 +364,22 @@ internal sealed class HudSurface : IDisposable
             NativeHud.DeleteDC(_dc);
             _dc = IntPtr.Zero;
         }
+    }
+}
+
+internal static class GdiPathTextMeasure
+{
+    public static (float Width, float Height) Measure(FontFamily family, FontStyle style, float emSizePixels, string text)
+    {
+        float safePx = float.IsFinite(emSizePixels) ? Math.Max(1f, emSizePixels) : 12f;
+        if (string.IsNullOrEmpty(text))
+            return (0f, safePx);
+
+        using var path = new GraphicsPath();
+        path.AddString(text, family, (int)style, safePx, PointF.Empty, StringFormat.GenericTypographic);
+        RectangleF bounds = path.GetBounds();
+        if (bounds.Width <= 0f || bounds.Height <= 0f)
+            return (safePx, safePx);
+        return (bounds.Width, bounds.Height);
     }
 }
