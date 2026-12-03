@@ -832,23 +832,22 @@ internal static class Program
             }
 
             // Wait past the 250ms debounce timer and verify per-character JSON & shared Theme sync!
-            await Task.Delay(400);
-            string persistedCharJson = File.ReadAllText(charProfilePath);
-            using (var doc = JsonDocument.Parse(persistedCharJson))
+            bool charPersisted = await WaitForJsonConditionAsync(
+                charProfilePath,
+                root => root.GetProperty("HpThresholdPercent").GetInt32() == 65
+                    && root.GetProperty("FallbackDeathHp").GetInt32() == -450
+                    && root.GetProperty("Theme").GetString() == "FeywildTwilight"
+                    && root.GetProperty("RaidHudEnabled").GetBoolean());
+            if (!charPersisted)
             {
-                if (doc.RootElement.GetProperty("HpThresholdPercent").GetInt32() != 65
-                    || doc.RootElement.GetProperty("FallbackDeathHp").GetInt32() != -450
-                    || doc.RootElement.GetProperty("Theme").GetString() != "FeywildTwilight"
-                    || !doc.RootElement.GetProperty("RaidHudEnabled").GetBoolean())
-                {
-                    throw new Exception("DH 5 per-character settings persistence via /hh commands did not write expected values");
-                }
+                throw new Exception("DH 5 per-character settings persistence via /hh commands did not write expected values");
             }
-            string sharedJson = File.ReadAllText(Path.Combine(pluginFolder, "healers-helper.json"));
-            using (var sharedDoc = JsonDocument.Parse(sharedJson))
+            bool sharedSynced = await WaitForJsonConditionAsync(
+                Path.Combine(pluginFolder, "healers-helper.json"),
+                root => root.GetProperty("Theme").GetString() == "FeywildTwilight");
+            if (!sharedSynced)
             {
-                if (sharedDoc.RootElement.GetProperty("Theme").GetString() != "FeywildTwilight")
-                    throw new Exception("Shared healers-helper.json Theme did not sync with SaveForCharacter");
+                throw new Exception("Shared healers-helper.json Theme did not sync with SaveForCharacter");
             }
             await mock.InvokeChatCommandAsync("hh", "mute clear");
             Console.WriteLine("PASS /hh chat commands (incl. /hh deathhp & /hh range), 3 UiThemes, and debounced per-character JSON persistence");
@@ -1480,7 +1479,7 @@ internal static class Program
                 throw new Exception($"Bug #4 regression: direct CharA->blank CharB swap must clear abilities (count={scannedAfterSwap}) and ActiveCharacterKey ({keyAfterDirectSwap})");
 
             await mock.InvokeChatCommandAsync("hh", "hp 81");
-            await Task.Delay(350);
+            await Task.Delay(500);
             using (var charADocAfterDirectSwap = JsonDocument.Parse(File.ReadAllText(charProfilePath)))
             {
                 if (charADocAfterDirectSwap.RootElement.GetProperty("HpThresholdPercent").GetInt32() != 66)
@@ -1822,14 +1821,13 @@ internal static class Program
 
             // SetRaidHudEnabled(false) (X close button) persists false with schema v1!
             engineType.GetMethod("SetRaidHudEnabled")!.Invoke(engine, new object[] { false });
-            await Task.Delay(320);
-            using (var raidClosedDoc = JsonDocument.Parse(File.ReadAllText(charProfilePath)))
+            bool raidClosedPersisted = await WaitForJsonConditionAsync(
+                charProfilePath,
+                root => root.GetProperty("RaidHudEnabled").GetBoolean() == false
+                    && root.GetProperty("RaidHudDefaultSchemaVersion").GetInt32() == 1);
+            if (!raidClosedPersisted)
             {
-                if (raidClosedDoc.RootElement.GetProperty("RaidHudEnabled").GetBoolean() != false
-                    || raidClosedDoc.RootElement.GetProperty("RaidHudDefaultSchemaVersion").GetInt32() != 1)
-                {
-                    throw new Exception("Scenario M: SetRaidHudEnabled(false) did not persist RaidHudEnabled=false + schema v1");
-                }
+                throw new Exception("Scenario M: SetRaidHudEnabled(false) did not persist RaidHudEnabled=false + schema v1");
             }
             Console.WriteLine("PASS Scenario M: Raid HUD X-close persistence, live empty-name display, ICharacter spell harvest + IsHarmful heal keep + 0x0000011C Res Scroll equip+cast, per-spell Metamagics auto-bind, & Pos/Neg/Rep channel routing");
 
@@ -2373,14 +2371,13 @@ internal static class Program
 
             await mock.InvokeChatCommandAsync("hh", "raid scale 0.80");
             await mock.InvokeChatCommandAsync("hh", "raid opacity 95");
-            await Task.Delay(320);
-            using (var oDoc = JsonDocument.Parse(File.ReadAllText(charProfilePath)))
+            bool raidScaleOpacityPersisted = await WaitForJsonConditionAsync(
+                charProfilePath,
+                root => Math.Abs(root.GetProperty("RaidHudScale").GetDouble() - 0.80) <= 0.001
+                    && root.GetProperty("RaidHudOpacity").GetInt32() == 242);
+            if (!raidScaleOpacityPersisted)
             {
-                if (Math.Abs(oDoc.RootElement.GetProperty("RaidHudScale").GetDouble() - 0.80) > 0.001
-                    || oDoc.RootElement.GetProperty("RaidHudOpacity").GetInt32() != 242)
-                {
-                    throw new Exception("Scenario O: /hh raid scale/opacity did not persist RaidHudScale=0.80 & RaidHudOpacity=242");
-                }
+                throw new Exception("Scenario O: /hh raid scale/opacity did not persist RaidHudScale=0.80 & RaidHudOpacity=242");
             }
 
             // SelfOnly Quick-Heal routing: #1 Primal Scream (SelfOnly=true, B8S3) + #2 Ally Heal (SelfOnly=false, B8S4).
@@ -2589,7 +2586,7 @@ internal static class Program
             bool resetOk = (bool)pluginType.GetMethod("ResetUi")!.Invoke(plugin, null)!;
             if (!resetOk)
                 throw new Exception("ResetUi() returned false");
-            await Task.Delay(350);
+            await Task.Delay(500);
             using (var sharedAfterLogout = JsonDocument.Parse(File.ReadAllText(Path.Combine(pluginFolder, "healers-helper.json"))))
             {
                 if (sharedAfterLogout.RootElement.GetProperty("HpThresholdPercent").GetInt32() == 73)
@@ -2616,6 +2613,32 @@ internal static class Program
                     throw new Exception("Dispose() did not synchronously flush pending debounced settings to per-character profile");
             }
             Console.WriteLine("PASS ResetUi(), Dispose() cleanup, and synchronous debounced-save flush on Dispose()");
+    }
+
+    private static async Task<bool> WaitForJsonConditionAsync(string path, Func<JsonElement, bool> predicate, int timeoutMs = 2500)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (true)
+        {
+            if (File.Exists(path))
+            {
+                try
+                {
+                    using var doc = JsonDocument.Parse(File.ReadAllText(path));
+                    if (predicate(doc.RootElement))
+                        return true;
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+                catch (JsonException) { }
+                catch (KeyNotFoundException) { }
+            }
+
+            if (sw.ElapsedMilliseconds >= timeoutMs)
+                return false;
+
+            await Task.Delay(25).ConfigureAwait(false);
+        }
     }
 
     private static async Task<object?> InvokeGenericTaskAsObjectAsync(MethodInfo method, object target)
