@@ -34,6 +34,11 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
     internal const uint PositiveDamageVulnerabilityPropertyId = LifeStatusEvaluator.PositiveDamageVulnerabilityPropertyId;
     internal const uint NegativeDamageVulnerabilityPropertyId = LifeStatusEvaluator.NegativeDamageVulnerabilityPropertyId;
     internal const uint RepairDamageVulnerabilityPropertyId = LifeStatusEvaluator.RepairDamageVulnerabilityPropertyId;
+    internal const uint HealingAmplificationPositivePropertyId = LifeStatusEvaluator.HealingAmplificationPositivePropertyId;
+    internal const uint HealingAmplificationNegativePropertyId = LifeStatusEvaluator.HealingAmplificationNegativePropertyId;
+    internal const uint HealingAmplificationRepairPropertyId = LifeStatusEvaluator.HealingAmplificationRepairPropertyId;
+    internal const uint CreatureGenusPropertyId = LifeStatusEvaluator.CreatureGenusPropertyId;
+    internal const uint NegativeNoReductionPropertyId = LifeStatusEvaluator.NegativeNoReductionPropertyId;
     internal const uint DeathIsResurrectWardedPropertyId = LifeStatusEvaluator.DeathIsResurrectWardedPropertyId;
 
     private static readonly uint[] HydratedEntityProps =
@@ -44,6 +49,11 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
         PositiveDamageVulnerabilityPropertyId,
         NegativeDamageVulnerabilityPropertyId,
         RepairDamageVulnerabilityPropertyId,
+        HealingAmplificationPositivePropertyId,
+        HealingAmplificationNegativePropertyId,
+        HealingAmplificationRepairPropertyId,
+        CreatureGenusPropertyId,
+        NegativeNoReductionPropertyId,
         DeathIsResurrectWardedPropertyId
     ];
 
@@ -211,7 +221,12 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
         bool IsOutOfRange,
         float? PositiveHealingMultiplier,
         float? NegativeHealingMultiplier,
-        float? RepairHealingMultiplier);
+        float? RepairHealingMultiplier,
+        bool? ExplicitUndeadForm = null,
+        float? BasePositiveHealingMultiplier = null,
+        int? PositiveHealingAmp = null,
+        int? NegativeHealingAmp = null,
+        int? RepairHealingAmp = null);
 
     private sealed record WorldSnapshot(
         ulong? CharacterId,
@@ -682,7 +697,7 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
         string trimmed = (rest ?? "").Trim();
         if (string.IsNullOrEmpty(trimmed) || trimmed.Equals("help", StringComparison.OrdinalIgnoreCase))
         {
-            PrintChat("Commands: /hh on|off | party | focus | hp <5-95> | deathhp <hp|off> | range <0-150|off> | banner | raid | theme <eberron|cannith|feywild> | heal | target | mute <name|clear> | score | reset | status");
+            PrintChat("Commands: /hh on|off | party | focus | hp <5-95> | deathhp <hp|off> | range <0-150|off> | banner | raid | raidscale <0.6-2.0> | raidopacity <15-100> | theme <eberron|cannith|feywild> | heal | target | mute <name|clear> | score | reset | status");
             return Task.CompletedTask;
         }
 
@@ -799,12 +814,53 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
 
             case "raid":
             {
-                var s = GetSettings();
-                s.RaidHudEnabled = !s.RaidHudEnabled;
-                SaveSettings(s);
-                PrintChat($"Triage Raid HUD: {(s.RaidHudEnabled ? "ON" : "OFF")}.");
+                if (string.IsNullOrEmpty(arg))
+                {
+                    var s = GetSettings();
+                    s.RaidHudEnabled = !s.RaidHudEnabled;
+                    SaveSettings(s);
+                    PrintChat($"Triage Raid HUD: {(s.RaidHudEnabled ? "ON" : "OFF")}.");
+                }
+                else if (arg.Equals("on", StringComparison.OrdinalIgnoreCase))
+                {
+                    SetRaidHudEnabled(true);
+                    PrintChat("Triage Raid HUD: ON.");
+                }
+                else if (arg.Equals("off", StringComparison.OrdinalIgnoreCase))
+                {
+                    SetRaidHudEnabled(false);
+                    PrintChat("Triage Raid HUD: OFF.");
+                }
+                else
+                {
+                    string[] raidParts = arg.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries);
+                    string raidSub = raidParts[0].ToLowerInvariant();
+                    string raidVal = raidParts.Length > 1 ? raidParts[1].Trim() : "";
+                    if (raidSub is "scale" or "size")
+                    {
+                        HandleRaidScaleCommand(raidVal);
+                    }
+                    else if (raidSub is "opacity" or "alpha")
+                    {
+                        HandleRaidOpacityCommand(raidVal);
+                    }
+                    else
+                    {
+                        PrintChat("Usage: /hh raid [on|off|scale <0.60-2.00>|opacity <15-100>]");
+                    }
+                }
                 break;
             }
+
+            case "raidscale":
+            case "raidsize":
+                HandleRaidScaleCommand(arg);
+                break;
+
+            case "raidopacity":
+            case "raidalpha":
+                HandleRaidOpacityCommand(arg);
+                break;
 
             case "theme":
                 if (string.IsNullOrEmpty(arg))
@@ -910,7 +966,10 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
                     ? "OFF"
                     : string.Create(CultureInfo.InvariantCulture, $"{s.MaxCastRangeMeters:0.#}m");
                 string scanPart = string.Create(CultureInfo.InvariantCulture, $"{LastScanDurationMs:0.0}ms ({LastScanMemberCount})");
-                PrintChat($"Plugin={(s.PluginEnabled ? "ON" : "OFF")} | Mode={s.Mode} | HP<={s.HpThresholdPercent}% | DeathHP={deathHpPart} | Range={rangePart} | Scan={scanPart} | Theme={UiThemePalette.For(s.Theme).Key} | Banner={(s.HudEnabled ? "ON" : "OFF")} | RaidHUD={(s.RaidHudEnabled ? "ON" : "OFF")} | {GetRaidKeymapSummary()}{mutedPart}");
+                string raidPart = s.RaidHudEnabled
+                    ? string.Create(CultureInfo.InvariantCulture, $"ON ({s.RaidHudScale:0.00}x, {SettingsInput.RaidHudOpacityToPercent(s.RaidHudOpacity)}%)")
+                    : "OFF";
+                PrintChat($"Plugin={(s.PluginEnabled ? "ON" : "OFF")} | Mode={s.Mode} | HP<={s.HpThresholdPercent}% | DeathHP={deathHpPart} | Range={rangePart} | Scan={scanPart} | Theme={UiThemePalette.For(s.Theme).Key} | Banner={(s.HudEnabled ? "ON" : "OFF")} | RaidHUD={raidPart} | {GetRaidKeymapSummary()}{mutedPart}");
                 break;
             }
 
@@ -920,6 +979,50 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
         }
 
         return Task.CompletedTask;
+    }
+
+    private void HandleRaidScaleCommand(string arg)
+    {
+        if (string.IsNullOrEmpty(arg))
+        {
+            double curScale = ReadSettingsSnapshot().RaidHudScale;
+            PrintChat(string.Create(CultureInfo.InvariantCulture, $"Triage Raid HUD scale: {curScale:0.00}x. Usage: /hh raidscale <{Settings.MinRaidHudScale:0.00}-{Settings.MaxRaidHudScale:0.00}>"));
+            return;
+        }
+
+        if (SettingsInput.TryRaidHudScale(arg, out double parsedScale))
+        {
+            var s = GetSettings();
+            s.RaidHudScale = parsedScale;
+            SaveSettings(s);
+            PrintChat(string.Create(CultureInfo.InvariantCulture, $"Triage Raid HUD scale set to {s.RaidHudScale:0.00}x."));
+        }
+        else
+        {
+            PrintChat(string.Create(CultureInfo.InvariantCulture, $"Usage: /hh raidscale <{Settings.MinRaidHudScale:0.00}-{Settings.MaxRaidHudScale:0.00}> (e.g. /hh raidscale 1.25)"));
+        }
+    }
+
+    private void HandleRaidOpacityCommand(string arg)
+    {
+        if (string.IsNullOrEmpty(arg))
+        {
+            int curPct = SettingsInput.RaidHudOpacityToPercent(ReadSettingsSnapshot().RaidHudOpacity);
+            PrintChat($"Triage Raid HUD opacity: {curPct}%. Usage: /hh raidopacity <{Settings.MinRaidHudOpacityPercent}-{Settings.MaxRaidHudOpacityPercent}>");
+            return;
+        }
+
+        if (SettingsInput.TryRaidHudOpacityPercent(arg, out int parsedOpacity))
+        {
+            var s = GetSettings();
+            s.RaidHudOpacity = parsedOpacity;
+            SaveSettings(s);
+            PrintChat($"Triage Raid HUD opacity set to {SettingsInput.RaidHudOpacityToPercent(s.RaidHudOpacity)}%.");
+        }
+        else
+        {
+            PrintChat($"Usage: /hh raidopacity <{Settings.MinRaidHudOpacityPercent}-{Settings.MaxRaidHudOpacityPercent}> (e.g. /hh raidopacity 75)");
+        }
     }
 
     private void PrintChat(string message)
@@ -2233,10 +2336,12 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
             return !member.IsRaiseWarded && !member.IsRaiseLockedOut;
 
         Settings snap = ReadSettingsSnapshot();
+        ulong activeChar = unchecked((ulong)Volatile.Read(ref _characterIdBits));
         return HealerAbilityClassifier.HasCompatibleHealEntry(
             member,
             snap.GetEffectiveQuickCastChain(isRaise: false),
-            ResolveEntryNameForChannel);
+            ResolveEntryNameForChannel,
+            activeChar > 0 && activeChar < ulong.MaxValue ? activeChar : null);
     }
 
     private bool CanHealMemberLocked(WatchedMemberSnapshot member)
@@ -2247,7 +2352,16 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
         return HealerAbilityClassifier.HasCompatibleHealEntry(
             member,
             _settings.GetEffectiveQuickCastChain(isRaise: false),
-            ResolveEntryNameForChannel);
+            ResolveEntryNameForChannel,
+            _character);
+    }
+
+    internal string? ResolveHotbarSlotName(int bar1, int slot1)
+    {
+        if (bar1 is < 1 or > 20 || slot1 is < 1 or > 10)
+            return null;
+
+        return ResolveMetadataForEntry(new QuickCastEntry(bar1, slot1, 0u))?.Name;
     }
 
     private string? ResolveEntryNameForChannel(QuickCastEntry entry)
@@ -3677,9 +3791,15 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
             return $"{member.Name} (resurrect warded)";
 
         if (!member.IsTrulyDead && !CanHealMemberLocked(member))
-            return member.IsUndeadForm
-                ? $"{member.Name} (undead / no negative heal configured)"
-                : $"{member.Name} (positive heal blocked)";
+        {
+            if (member.IsUndeadForm)
+                return $"{member.Name} (undead / no negative heal configured)";
+            if (member.IsHealBlocked)
+                return $"{member.Name} (positive heal blocked)";
+            if (HealerAbilityClassifier.HasOnlySelfOnlyHeals(member, _settings.GetEffectiveQuickCastChain(isRaise: false), _character))
+                return $"{member.Name} (only self-only heals configured)";
+            return $"{member.Name} (no compatible heal configured)";
+        }
 
         if (member.IsTrulyDead && _raiseLockout.IsLockedOut(member.Id, now))
         {
@@ -3726,9 +3846,15 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
             ResolvedActionMetadata? meta = ResolveMetadataForEntry(entry);
             string label = ResolveEntryDisplayName(entry);
 
-            // Positive / Negative (Undead) / Repair (Construct) / Universal heal channel routing.
+            // Self-only & Positive / Negative (Undead) / Repair (Construct) / Universal heal channel routing.
             if (!isRaise)
             {
+                if (!HealerAbilityClassifier.CanEntryTargetMember(entry, member, _character))
+                {
+                    unavailableReasons.Add($"{label} (self-only)");
+                    continue;
+                }
+
                 HealChannel effectiveChannel = HealerAbilityClassifier.ResolveEffectiveChannel(entry, meta?.Name);
                 if (!HealerAbilityClassifier.CanMemberReceiveChannel(member, effectiveChannel))
                 {
@@ -4588,7 +4714,26 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
     internal async Task RunTickOnceForTestAsync()
     {
         if (_disposed) return;
-        await TickAsync().ConfigureAwait(false);
+        try { _timer.Change(Timeout.Infinite, Timeout.Infinite); }
+        catch (ObjectDisposedException) { return; }
+
+        while (!_disposed && Interlocked.CompareExchange(ref _tickRunning, 1, 0) != 0)
+            await Task.Delay(5).ConfigureAwait(false);
+
+        if (_disposed)
+        {
+            Interlocked.Exchange(ref _tickRunning, 0);
+            return;
+        }
+
+        try
+        {
+            await TickAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _tickRunning, 0);
+        }
     }
 
     private async Task TickAsync()
@@ -5048,7 +5193,7 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
             }
 
             inRange.Add(selfId);
-            var hints = ReadEntityHydratedHints(selfEntity!);
+            var hints = ReadEntityHydratedHints(selfEntity!, isSelf: true);
             bool explicitDown = hints.LifeStateRaw is LifeStatusEvaluator.LifeStateDead or LifeStatusEvaluator.LifeStateIncapacitated
                 || hints.HasSoulstoneProp;
 
@@ -5074,14 +5219,21 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
                 settings.MaxCastRangeMeters,
                 selfLoc,
                 selfLoc);
-            bool isHealBlocked = LifeStatusEvaluator.IsPositiveHealBlocked(hints.PositiveHealingMultiplier);
+            bool isHealBlocked = hints.Healing.IsHealBlocked;
             bool isRaiseWarded = LifeStatusEvaluator.IsRaiseWarded(hints.ResurrectWardedRaw);
 
             list.Add(new MemberScanObservation(
                 selfId, selfName, hp, maxHp, 0, true, tempHp, sp, maxSp,
                 HasLiveEntity: true, hints.LifeStateRaw, hints.HasSoulstoneProp, hints.IncapBonus,
                 isHealBlocked, isRaiseWarded, selfDist, selfOutOfRange,
-                hints.PositiveHealingMultiplier, hints.NegativeHealingMultiplier, hints.RepairHealingMultiplier));
+                hints.Healing.PositiveHealingMultiplier,
+                hints.Healing.NegativeHealingMultiplier,
+                hints.Healing.RepairHealingMultiplier,
+                hints.Healing.IsUndeadForm,
+                hints.Healing.BasePositiveHealingMultiplier,
+                hints.Healing.PositiveHealingAmp,
+                hints.Healing.NegativeHealingAmp,
+                hints.Healing.RepairHealingAmp));
             selfSp = selfEntity.SpellPoints_Current;
         }
         else
@@ -5117,7 +5269,7 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
                 settings.MaxCastRangeMeters,
                 selfLoc,
                 targetLoc);
-            bool isHealBlocked = hasLiveEntity && LifeStatusEvaluator.IsPositiveHealBlocked(hints.PositiveHealingMultiplier);
+            bool isHealBlocked = hasLiveEntity && hints.Healing.IsHealBlocked;
             bool isRaiseWarded = hasLiveEntity && LifeStatusEvaluator.IsRaiseWarded(hints.ResurrectWardedRaw);
 
             int hp = (hasLiveEntity ? ent!.HitPoints_Current : null) ?? m.HitPoints;
@@ -5135,7 +5287,14 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
                 m.Id, name, hp, maxHp, slot, connected, tempHp, sp, maxSp,
                 hasLiveEntity, hints.LifeStateRaw, hints.HasSoulstoneProp, hints.IncapBonus,
                 isHealBlocked, isRaiseWarded, distanceMeters, isOutOfRange,
-                hints.PositiveHealingMultiplier, hints.NegativeHealingMultiplier, hints.RepairHealingMultiplier));
+                hasLiveEntity ? hints.Healing.PositiveHealingMultiplier : null,
+                hasLiveEntity ? hints.Healing.NegativeHealingMultiplier : null,
+                hasLiveEntity ? hints.Healing.RepairHealingMultiplier : null,
+                hasLiveEntity ? hints.Healing.IsUndeadForm : null,
+                hasLiveEntity ? hints.Healing.BasePositiveHealingMultiplier : null,
+                hasLiveEntity ? hints.Healing.PositiveHealingAmp : null,
+                hasLiveEntity ? hints.Healing.NegativeHealingAmp : null,
+                hasLiveEntity ? hints.Healing.RepairHealingAmp : null));
         }
 
         if (settings.Mode == TrackingMode.SinglePlayer)
@@ -5489,7 +5648,7 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
             settings.MaxCastRangeMeters,
             selfLoc,
             targetLoc);
-        bool isHealBlocked = LifeStatusEvaluator.IsPositiveHealBlocked(hints.PositiveHealingMultiplier);
+        bool isHealBlocked = hints.Healing.IsHealBlocked;
         bool isRaiseWarded = LifeStatusEvaluator.IsRaiseWarded(hints.ResurrectWardedRaw);
         string entName = SafeGetEntityName(ent);
         string name = !string.IsNullOrWhiteSpace(entName)
@@ -5501,16 +5660,21 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
             ent.InstanceId, name, hp, maxHp, -1, true, tempHp, sp, maxSp,
             HasLiveEntity: true, hints.LifeStateRaw, hints.HasSoulstoneProp, hints.IncapBonus,
             isHealBlocked, isRaiseWarded, distanceMeters, isOutOfRange,
-            hints.PositiveHealingMultiplier, hints.NegativeHealingMultiplier, hints.RepairHealingMultiplier));
+            hints.Healing.PositiveHealingMultiplier,
+            hints.Healing.NegativeHealingMultiplier,
+            hints.Healing.RepairHealingMultiplier,
+            hints.Healing.IsUndeadForm,
+            hints.Healing.BasePositiveHealingMultiplier,
+            hints.Healing.PositiveHealingAmp,
+            hints.Healing.NegativeHealingAmp,
+            hints.Healing.RepairHealingAmp));
     }
 
     private readonly record struct EntityHydratedHints(
         int? LifeStateRaw,
         bool HasSoulstoneProp,
         int? IncapBonus,
-        float? PositiveHealingMultiplier,
-        float? NegativeHealingMultiplier,
-        float? RepairHealingMultiplier,
+        LifeStatusEvaluator.HealingProfile Healing,
         int? ResurrectWardedRaw);
 
     private ulong? SafeGetCurrentCharacterId()
@@ -5747,16 +5911,111 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
         catch (Exception ex) { LogErrorRateLimited("entity-lifestate", ex); return null; }
     }
 
-    private EntityHydratedHints ReadEntityHydratedHints(IEntity ent)
+    private EntityHydratedHints ReadEntityHydratedHints(IEntity ent, bool isSelf = false)
     {
         int? lifeStateRaw = SafeGetLifeState(ent) is { } ls ? (int)ls : TryReadLifeStateProperty(ent);
         bool hasSoulstone = IsActiveSoulstoneProperty(TryGetEntityProperty(ent, SoulStonePropertyId));
         int? incapBonus = TryReadNonNegativeIntProperty(TryGetEntityProperty(ent, IncapacitatedBonusPropertyId));
-        float? posMult = TryReadFloatProperty(TryGetEntityProperty(ent, PositiveDamageVulnerabilityPropertyId));
-        float? negMult = TryReadFloatProperty(TryGetEntityProperty(ent, NegativeDamageVulnerabilityPropertyId));
-        float? repMult = TryReadFloatProperty(TryGetEntityProperty(ent, RepairDamageVulnerabilityPropertyId));
+        // Use dynamic-only property lookup for healing/amp/genus to prevent static base Player weenie (0x79000054)
+        // defaults (e.g. Repair_DamageVulnerability=1.0) from leaking onto un-replicated remote party members!
+        float? posVuln = TryReadFloatProperty(TryGetDynamicEntityProperty(ent, PositiveDamageVulnerabilityPropertyId));
+        float? negVuln = TryReadFloatProperty(TryGetDynamicEntityProperty(ent, NegativeDamageVulnerabilityPropertyId));
+        float? repVuln = TryReadFloatProperty(TryGetDynamicEntityProperty(ent, RepairDamageVulnerabilityPropertyId));
+        int? posAmp = TryReadSignedIntProperty(TryGetDynamicEntityProperty(ent, HealingAmplificationPositivePropertyId));
+        int? negAmp = TryReadSignedIntProperty(TryGetDynamicEntityProperty(ent, HealingAmplificationNegativePropertyId));
+        int? repAmp = TryReadSignedIntProperty(TryGetDynamicEntityProperty(ent, HealingAmplificationRepairPropertyId));
+        ulong? creatureGenus = TryReadBitfield64Property(TryGetDynamicEntityProperty(ent, CreatureGenusPropertyId));
+        int? negNoReduction = TryReadIntOrBoolProperty(TryGetDynamicEntityProperty(ent, NegativeNoReductionPropertyId));
         int? resurrectWarded = TryReadIntOrBoolProperty(TryGetEntityProperty(ent, DeathIsResurrectWardedPropertyId));
-        return new EntityHydratedHints(lifeStateRaw, hasSoulstone, incapBonus, posMult, negMult, repMult, resurrectWarded);
+
+        LifeStatusEvaluator.HealingProfile healing = LifeStatusEvaluator.EvaluateHealingProfile(
+            posVuln,
+            negVuln,
+            repVuln,
+            posAmp,
+            negAmp,
+            repAmp,
+            creatureGenus,
+            negNoReduction,
+            isSelf);
+        return new EntityHydratedHints(lifeStateRaw, hasSoulstone, incapBonus, healing, resurrectWarded);
+    }
+
+    private IProperty? TryGetDynamicEntityProperty(IEntity ent, uint propertyId)
+    {
+        IPropertyCollection? inst = null;
+        IPropertyCollection? detail = null;
+        try { inst = ent.InstanceProperties; }
+        catch (Exception ex) { LogErrorRateLimited("get-entity-inst-coll", ex); }
+
+        if (inst is not null)
+        {
+            try
+            {
+                if (inst.GetProperty(propertyId) is { } instProp)
+                    return instProp;
+            }
+            catch (Exception ex)
+            {
+                LogErrorRateLimited("get-entity-inst-prop", ex);
+            }
+        }
+
+        try { detail = ent.DetailedProperties; }
+        catch (Exception ex) { LogErrorRateLimited("get-entity-detail-coll", ex); }
+
+        if (detail is not null)
+        {
+            try
+            {
+                if (detail.GetProperty(propertyId) is { } detailProp)
+                    return detailProp;
+            }
+            catch (Exception ex)
+            {
+                LogErrorRateLimited("get-entity-detail-prop", ex);
+            }
+        }
+
+        // Only fall back to ent.GetProperty(id) when BOTH InstanceProperties and DetailedProperties are null
+        // so live remote entities never inherit static base Player template defaults (0x79000054).
+        if (inst is null && detail is null)
+        {
+            try { return ent.GetProperty(propertyId); }
+            catch (Exception ex) { LogErrorRateLimited("get-entity-prop", ex); }
+        }
+
+        return null;
+    }
+
+    private ulong? TryReadBitfield64Property(IProperty? prop)
+    {
+        if (prop is null) return null;
+        try
+        {
+            if (prop is IBitFieldProperty bf && bf.RawValue is long bfRaw)
+                return unchecked((ulong)bfRaw);
+            if (prop is IInt64Property i64 && i64.Int64Value is long lv)
+                return unchecked((ulong)lv);
+            if (prop is IUInt32Property u32 && u32.UInt32Value is uint uv)
+                return uv;
+            if (prop is IInt32Property i32 && i32.Int32Value is int iv)
+                return unchecked((ulong)(long)iv);
+
+            return prop.Value switch
+            {
+                ulong ul => ul,
+                long l => unchecked((ulong)l),
+                uint u => u,
+                int i => unchecked((ulong)(long)i),
+                _ => null
+            };
+        }
+        catch (Exception ex)
+        {
+            LogErrorRateLimited("read-bitfield64-prop", ex);
+            return null;
+        }
     }
 
     private double? TryReadEntityCooldownTimerSeconds(IEntity ent, uint timerPropId)
@@ -6039,7 +6298,14 @@ internal sealed class Dh5HealerEngine : IHealerEngineView, IDisposable
             obs.PositiveHealingMultiplier,
             obs.NegativeHealingMultiplier,
             obs.RepairHealingMultiplier,
-            isRaiseLockedOut);
+            isRaiseLockedOut)
+        {
+            ExplicitUndeadForm = obs.ExplicitUndeadForm,
+            BasePositiveHealingMultiplier = obs.BasePositiveHealingMultiplier,
+            PositiveHealingAmp = obs.PositiveHealingAmp,
+            NegativeHealingAmp = obs.NegativeHealingAmp,
+            RepairHealingAmp = obs.RepairHealingAmp
+        };
     }
 
     private void PruneLifeCachesLocked(HashSet<ulong> activeIds)

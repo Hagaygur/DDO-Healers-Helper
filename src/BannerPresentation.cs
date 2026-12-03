@@ -354,3 +354,89 @@ internal static class BannerPresentation
             $"Drag center to move • drag edges/wheel to resize ({fontSize}px) • Ctrl+wheel opacity ({opacity}) • locks in {seconds}s");
     }
 }
+
+internal readonly record struct RaidHudLayout(
+    bool TwoColumns,
+    int Rows,
+    float Scale,
+    float RowHeight,
+    float CardWidth,
+    float ColumnGap,
+    float RowGap,
+    float PanelWidth,
+    float PanelHeight,
+    float BaseRowFontSize,
+    float EffectiveAlpha,
+    float TextAlpha)
+{
+    public static RaidHudLayout Compute(
+        int memberCount,
+        float viewportWidth,
+        float viewportHeight,
+        float imGuiFontSize,
+        float windowPaddingX,
+        float windowPaddingY,
+        float titleBarHeight,
+        float baseItemSpacingY,
+        double raidHudScale,
+        int raidHudOpacity)
+    {
+        int safeMembers = Math.Max(0, memberCount);
+        float safeVpW = float.IsFinite(viewportWidth) ? Math.Max(180f, viewportWidth) : 1280f;
+        float safeVpH = float.IsFinite(viewportHeight) ? Math.Max(80f, viewportHeight) : 720f;
+        float safeFont = float.IsFinite(imGuiFontSize) ? Math.Clamp(imGuiFontSize, 10f, 32f) : 13f;
+        float safePadX = float.IsFinite(windowPaddingX) ? Math.Max(0f, windowPaddingX) : 8f;
+        float safePadY = float.IsFinite(windowPaddingY) ? Math.Max(0f, windowPaddingY) : 8f;
+        float safeTitleH = float.IsFinite(titleBarHeight) ? Math.Max(20f, titleBarHeight) : 24f;
+        float safeSpacingY = float.IsFinite(baseItemSpacingY) ? Math.Max(2f, baseItemSpacingY) : 4f;
+
+        float userScale = double.IsFinite(raidHudScale)
+            ? (float)Math.Clamp(raidHudScale, Settings.MinRaidHudScale, Settings.MaxRaidHudScale)
+            : (float)Settings.DefaultRaidHudScale;
+        int clampedOpacity = Math.Clamp(raidHudOpacity, Settings.MinRaidHudOpacity, Settings.MaxRaidHudOpacity);
+        float effectiveAlpha = clampedOpacity / (float)Settings.MaxRaidHudOpacity;
+        float textAlpha = Math.Clamp(0.45f + (0.55f * effectiveAlpha), 0.45f, 1.0f);
+
+        bool twoCols = safeMembers > 6;
+        int rows = twoCols ? (safeMembers + 1) / 2 : Math.Max(1, safeMembers);
+
+        float baseUiScale = Math.Clamp(safeFont / 13f, 1.0f, 1.65f);
+        float combinedScale = baseUiScale * userScale;
+
+        float rowHeight = MathF.Ceiling(Math.Clamp(32f * combinedScale, 20f, 96f));
+        float colGap = MathF.Ceiling(Math.Clamp(6f * combinedScale, 3f, 16f));
+        float rowGap = MathF.Ceiling(Math.Clamp(Math.Max(4f, safeSpacingY) * userScale, 2f, 14f));
+        float chromeW = (safePadX * 2f) + (twoCols ? colGap : 0f) + 4f;
+        float maxPanelW = Math.Max(160f, safeVpW - 16f);
+        float desiredCardW = (twoCols ? 216f : 250f) * combinedScale;
+        float maxCardW = Math.Max(90f, twoCols ? (maxPanelW - chromeW) * 0.5f : (maxPanelW - chromeW));
+        float cardWidth = MathF.Floor(Math.Min(desiredCardW, maxCardW));
+        float panelWidth = Math.Min(maxPanelW, (twoCols ? (cardWidth * 2f) : cardWidth) + chromeW);
+        float maxPanelH = Math.Max(80f, safeVpH - 16f);
+        float desiredPanelH = safeTitleH + (safePadY * 2f) + (rows * rowHeight) + (Math.Max(0, rows - 1) * rowGap) + 6f;
+        float panelHeight = Math.Min(maxPanelH, desiredPanelH);
+        float baseRowFontSize = Math.Clamp(safeFont * userScale, 9f, 36f);
+
+        return new RaidHudLayout(
+            twoCols,
+            rows,
+            userScale,
+            rowHeight,
+            cardWidth,
+            colGap,
+            rowGap,
+            panelWidth,
+            panelHeight,
+            baseRowFontSize,
+            effectiveAlpha,
+            textAlpha);
+    }
+
+    public static uint ScalePackedAlpha(uint imU32Color, float alphaMultiplier)
+    {
+        float safeMult = float.IsFinite(alphaMultiplier) ? Math.Clamp(alphaMultiplier, 0f, 1f) : 1f;
+        uint origAlpha = (imU32Color >> 24) & 0xFFu;
+        uint scaledAlpha = (uint)Math.Clamp((int)Math.Round(origAlpha * safeMult), 0, 255);
+        return (imU32Color & 0x00FFFFFFu) | (scaledAlpha << 24);
+    }
+}

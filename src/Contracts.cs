@@ -171,6 +171,7 @@ public sealed record QuickCastEntry(
     public ushort MetamagicsOn { get; init; }
     public ushort MetamagicsOff { get; init; }
     public HealChannel Channel { get; init; } = HealChannel.Auto;
+    public bool SelfOnly { get; init; } = false;
 
     public bool IsHotbar => Hotbar is >= 1 and <= 20 && Slot is >= 1 and <= 10;
     public bool IsDirectAction => !IsHotbar && ActionDid > 0;
@@ -193,7 +194,8 @@ public sealed record QuickCastEntry(
         {
             MetamagicsOn = cleanOn,
             MetamagicsOff = cleanOff,
-            Channel = cleanChannel
+            Channel = cleanChannel,
+            SelfOnly = SelfOnly
         };
     }
 
@@ -289,7 +291,15 @@ internal static class HealerAbilityClassifier
         "scroll of",
         "spring to summer",
         "unyielding sovereignty",
-        "positive energy"
+        "positive energy",
+        "primal scream",
+        "potion",
+        "elixir",
+        "oil of",
+        "second wind",
+        "shining through",
+        "blood tribute",
+        "eternal flask"
     ];
 
     private static readonly string[] WordKeywords =
@@ -365,24 +375,85 @@ internal static class HealerAbilityClassifier
         ArgumentNullException.ThrowIfNull(member);
         return effectiveChannel switch
         {
-            HealChannel.Positive => !member.IsUndeadForm && !member.IsHealBlocked,
-            HealChannel.Negative => member.IsUndeadForm
-                || (member.NegativeHealingMultiplier is float neg
-                    && float.IsFinite(neg)
-                    && neg > LifeStatusEvaluator.HealBlockMultiplierThreshold),
-            HealChannel.Repair => member.IsConstructRepairable
-                || (member.RepairHealingMultiplier is float rep
-                    && float.IsFinite(rep)
-                    && rep > LifeStatusEvaluator.HealBlockMultiplierThreshold),
+            HealChannel.Positive => !member.IsHealBlocked
+                && !LifeStatusEvaluator.IsPositiveHealBlocked(member.PositiveHealingMultiplier),
+            HealChannel.Negative => member.NegativeHealingMultiplier is float neg
+                && float.IsFinite(neg)
+                && neg > LifeStatusEvaluator.HealBlockMultiplierThreshold,
+            HealChannel.Repair => member.IsConstructRepairable,
             HealChannel.Universal => true,
-            _ => !member.IsUndeadForm && !member.IsHealBlocked
+            _ => !member.IsHealBlocked
+                && !LifeStatusEvaluator.IsPositiveHealBlocked(member.PositiveHealingMultiplier)
         };
+    }
+
+    public static bool InferDefaultSelfOnly(string? abilityName)
+    {
+        if (string.IsNullOrWhiteSpace(abilityName))
+            return false;
+
+        string lower = abilityName.Trim().ToLowerInvariant();
+        if (lower.Contains("primal scream", StringComparison.Ordinal)
+            || lower.Contains("second wind", StringComparison.Ordinal)
+            || lower.Contains("blood tribute", StringComparison.Ordinal)
+            || lower.Contains("shining through", StringComparison.Ordinal)
+            || lower.Contains("wholeness of body", StringComparison.Ordinal)
+            || lower.Contains("wholeness of spirit", StringComparison.Ordinal)
+            || lower.Contains("eternal flask", StringComparison.Ordinal)
+            || lower.Contains("oil of ", StringComparison.Ordinal)
+            || lower.StartsWith("drink ", StringComparison.Ordinal)
+            || ContainsWholeWord(lower, "potion")
+            || ContainsWholeWord(lower, "elixir"))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    public static bool CanEntryTargetMember(
+        QuickCastEntry entry,
+        WatchedMemberSnapshot member,
+        ulong? selfCharacterId = null)
+    {
+        ArgumentNullException.ThrowIfNull(entry);
+        ArgumentNullException.ThrowIfNull(member);
+
+        if (!entry.SelfOnly)
+            return true;
+
+        return member.IsSelf
+            || (selfCharacterId is > 0 and < ulong.MaxValue && member.Id == selfCharacterId.Value);
+    }
+
+    public static bool HasOnlySelfOnlyHeals(
+        WatchedMemberSnapshot member,
+        QuickCastEntry[]? healChain,
+        ulong? selfCharacterId = null)
+    {
+        ArgumentNullException.ThrowIfNull(member);
+        if (healChain is null || healChain.Length == 0)
+            return false;
+
+        bool anyEnabled = false;
+        for (int i = 0; i < healChain.Length; i++)
+        {
+            var entry = healChain[i];
+            if (entry is null || !entry.Enabled || !entry.IsConfigured)
+                continue;
+            anyEnabled = true;
+            if (CanEntryTargetMember(entry, member, selfCharacterId))
+                return false;
+        }
+
+        return anyEnabled;
     }
 
     public static bool HasCompatibleHealEntry(
         WatchedMemberSnapshot member,
         QuickCastEntry[]? healChain,
-        Func<QuickCastEntry, string?>? nameResolver = null)
+        Func<QuickCastEntry, string?>? nameResolver = null,
+        ulong? selfCharacterId = null)
     {
         ArgumentNullException.ThrowIfNull(member);
         if (healChain is null || healChain.Length == 0)
@@ -395,6 +466,8 @@ internal static class HealerAbilityClassifier
             if (entry is null || !entry.Enabled || !entry.IsConfigured)
                 continue;
             anyEnabled = true;
+            if (!CanEntryTargetMember(entry, member, selfCharacterId))
+                continue;
             HealChannel effective = ResolveEffectiveChannel(entry, nameResolver?.Invoke(entry));
             if (CanMemberReceiveChannel(member, effective))
                 return true;
@@ -416,8 +489,8 @@ internal static class HealerAbilityClassifier
     public static string DescribeIncompatibility(WatchedMemberSnapshot member, HealChannel effectiveChannel) =>
         effectiveChannel switch
         {
-            HealChannel.Positive => member.IsUndeadForm ? "target undead" : "target heal-blocked",
-            HealChannel.Negative => "target living",
+            HealChannel.Positive => member.IsUndeadForm ? "target undead (positive blocked)" : "target heal-blocked",
+            HealChannel.Negative => member.IsUndeadForm ? "negative heal blocked" : "target living",
             HealChannel.Repair => "target non-construct",
             _ => "incompatible"
         };
@@ -730,6 +803,14 @@ internal sealed record WatchedMemberSnapshot(
     float? RepairHealingMultiplier = null,
     bool IsRaiseLockedOut = false)
 {
+    public bool? ExplicitUndeadForm { get; init; }
+    public float? BasePositiveHealingMultiplier { get; init; }
+    public int? PositiveHealingAmp { get; init; }
+    public int? NegativeHealingAmp { get; init; }
+    public int? RepairHealingAmp { get; init; }
+
+    public bool IsSelf => PartySlotIndex == 0;
+
     public double Percent => MaxHitPoints > 0
         ? Math.Clamp(HitPoints * 100.0 / MaxHitPoints, -999, 100)
         : 100;
@@ -737,10 +818,11 @@ internal sealed record WatchedMemberSnapshot(
     public bool IsIncapacitated => (IsDeadOrDown || (MaxHitPoints > 0 && HitPoints <= 0)) && !IsTrulyDead;
 
     public bool IsUndeadForm =>
-        (IsHealBlocked || LifeStatusEvaluator.IsPositiveHealBlocked(PositiveHealingMultiplier))
-        && NegativeHealingMultiplier is float neg
-        && float.IsFinite(neg)
-        && neg > LifeStatusEvaluator.HealBlockMultiplierThreshold;
+        ExplicitUndeadForm
+        ?? ((IsHealBlocked || LifeStatusEvaluator.IsPositiveHealBlocked(PositiveHealingMultiplier))
+            && NegativeHealingMultiplier is float neg
+            && float.IsFinite(neg)
+            && neg > LifeStatusEvaluator.HealBlockMultiplierThreshold);
 
     public bool IsConstructRepairable =>
         RepairHealingMultiplier is float rep
@@ -777,13 +859,198 @@ internal static class LifeStatusEvaluator
     public const uint PositiveDamageVulnerabilityPropertyId = 0x10000B60u;
     public const uint NegativeDamageVulnerabilityPropertyId = 0x10000B5Cu;
     public const uint RepairDamageVulnerabilityPropertyId = 0x10001CDEu;
+    public const uint HealingAmplificationPositivePropertyId = 0x10009A46u;
+    public const uint HealingAmplificationNegativePropertyId = 0x10009A47u;
+    public const uint HealingAmplificationRepairPropertyId = 0x10009A45u;
+    public const uint CreatureGenusPropertyId = 0x10000ABCu;
+    public const uint NegativeNoReductionPropertyId = 0x1000BB5Cu;
     public const uint DeathIsResurrectWardedPropertyId = 0x1000CD04u;
+
+    // Creature_Genus Bitfield64 masks (bit = 1UL << ((int)enumVal - 1)):
+    // Undead (11 -> 0x400) | Undead_Former_LivingConstruct (37 -> 0x10_0000_0000) | Undead_Former_Humanoid (39 -> 0x40_0000_0000)
+    public const ulong UndeadGenusMask = 0x00000050_00000400UL;
+    // Construct (20 -> 0x8_0000) | LivingConstruct (36 -> 0x8_0000_0000)
+    public const ulong ConstructGenusMask = 0x00000008_00080000UL;
 
     public const float HealBlockMultiplierThreshold = 0.001f;
 
     public const int DefaultFallbackDeathHp = -200;
     public const int MinFallbackDeathHp = -5000;
     public const int MaxFallbackDeathHp = 0;
+
+    internal readonly record struct HealingProfile(
+        bool IsUndeadForm,
+        bool IsHealBlocked,
+        float? PositiveHealingMultiplier,
+        float? NegativeHealingMultiplier,
+        float? RepairHealingMultiplier,
+        float? BasePositiveHealingMultiplier,
+        int? PositiveHealingAmp,
+        int? NegativeHealingAmp,
+        int? RepairHealingAmp);
+
+    public static float ComputeAmpFactor(int ampRating) =>
+        MathF.Max(0.0f, 1.0f + (ampRating / 100.0f));
+
+    internal static HealingProfile EvaluateHealingProfile(
+        float? posVulnRaw,
+        float? negVulnRaw,
+        float? repVulnRaw,
+        int? posAmpRaw,
+        int? negAmpRaw,
+        int? repAmpRaw,
+        ulong? creatureGenusRaw,
+        int? negativeNoReductionRaw,
+        bool isSelf = false)
+    {
+        bool hasPosVuln = posVulnRaw is float pvCheck && float.IsFinite(pvCheck);
+        bool hasNegVuln = negVulnRaw is float nvCheck && float.IsFinite(nvCheck);
+        bool hasRepVuln = repVulnRaw is float rvCheck && float.IsFinite(rvCheck);
+        bool hasAnyDynamicSignal = isSelf
+            || hasPosVuln
+            || hasNegVuln
+            || hasRepVuln
+            || posAmpRaw.HasValue
+            || negAmpRaw.HasValue
+            || repAmpRaw.HasValue
+            || creatureGenusRaw.HasValue
+            || negativeNoReductionRaw.HasValue;
+
+        bool hasUndeadGenus = creatureGenusRaw is ulong g && (g & UndeadGenusMask) != 0UL;
+        bool hasConstructGenus = creatureGenusRaw is ulong cg && (cg & ConstructGenusMask) != 0UL;
+        bool negFlipsToHeal = hasNegVuln && negVulnRaw!.Value < -HealBlockMultiplierThreshold;
+        bool negBlockedToDamage = negativeNoReductionRaw is int nnr && nnr != 0;
+        bool isUndeadForm = hasUndeadGenus || negFlipsToHeal;
+
+        // Base Player weenie (0x79000054) defines Positive_DamageVulnerability = 1.0f; unmodified living
+        // fleshies omit 0x10000B60 from InstanceProperties while Humanoid Traits writes 0x10001CDE = 0.0f.
+        // Once any dynamic healing/amp/genus signal is present (or on local self), default absent posVuln to 1.0f.
+        float? posBase = hasPosVuln ? MathF.Max(0.0f, posVulnRaw!.Value) : null;
+        float? posEff = posBase.HasValue
+            ? posBase.Value * ComputeAmpFactor(posAmpRaw ?? 0)
+            : (hasAnyDynamicSignal ? 1.0f * ComputeAmpFactor(posAmpRaw ?? 0) : null);
+        bool isHealBlocked = IsPositiveHealBlocked(posEff);
+
+        float? negEff;
+        if (negBlockedToDamage)
+        {
+            negEff = 0.0f;
+        }
+        else if (negFlipsToHeal)
+        {
+            negEff = (-negVulnRaw!.Value) * ComputeAmpFactor(negAmpRaw ?? 0);
+        }
+        else if (hasUndeadGenus)
+        {
+            if (hasNegVuln && MathF.Abs(negVulnRaw!.Value) <= HealBlockMultiplierThreshold)
+                negEff = 0.0f;
+            else
+                negEff = 1.0f * ComputeAmpFactor(negAmpRaw ?? 0);
+        }
+        else if (hasAnyDynamicSignal)
+        {
+            // Living non-undead: unmodified (+1.0f) or positive Negative_DamageVulnerability is Negative DAMAGE, NOT healing.
+            negEff = 0.0f;
+        }
+        else
+        {
+            negEff = null;
+        }
+
+        float? repEff;
+        if (hasRepVuln)
+        {
+            repEff = MathF.Max(0.0f, repVulnRaw!.Value) * ComputeAmpFactor(repAmpRaw ?? 0);
+        }
+        else if (hasConstructGenus && !isUndeadForm)
+        {
+            repEff = 1.0f * ComputeAmpFactor(repAmpRaw ?? 0);
+        }
+        else
+        {
+            repEff = null;
+        }
+
+        return new HealingProfile(
+            isUndeadForm,
+            isHealBlocked,
+            posEff,
+            negEff,
+            repEff,
+            posBase,
+            posAmpRaw,
+            negAmpRaw,
+            repAmpRaw);
+    }
+
+    public static string FormatHealingProfileTooltipLines(WatchedMemberSnapshot member, bool healBlockedByRouting)
+    {
+        ArgumentNullException.ThrowIfNull(member);
+
+        var sb = new System.Text.StringBuilder(160);
+        if (member.IsUndeadForm)
+        {
+            bool negWorks = member.NegativeHealingMultiplier is float nm && float.IsFinite(nm) && nm > HealBlockMultiplierThreshold;
+            if (member.IsHealBlocked)
+            {
+                sb.Append(negWorks
+                    ? "\nForm: Undead (Positive blocked — Negative healing works)"
+                    : "\nForm: Undead (Positive & Negative healing blocked)");
+            }
+            else if (member.BasePositiveHealingMultiplier is float bp && float.IsFinite(bp) && bp > HealBlockMultiplierThreshold && bp < 0.999f)
+            {
+                sb.Append(negWorks
+                    ? string.Create(CultureInfo.InvariantCulture, $"\nForm: Undead (Negative heals; Positive {bp * 100f:0}% base)")
+                    : string.Create(CultureInfo.InvariantCulture, $"\nForm: Undead (Negative blocked; Positive {bp * 100f:0}% base)"));
+            }
+            else
+            {
+                sb.Append(negWorks
+                    ? "\nForm: Undead (Negative healing works)"
+                    : "\nForm: Undead (Negative healing blocked)");
+            }
+        }
+        else if (member.IsHealBlocked)
+        {
+            sb.Append("\nHeal Block: Positive healing blocked (0% multiplier)");
+        }
+        else if (healBlockedByRouting)
+        {
+            sb.Append(member.IsSelf
+                ? "\nHeal Routing: No compatible heal configured for your channel"
+                : "\nHeal Routing: No compatible ally heal configured (e.g., Self-only or wrong channel)");
+        }
+
+        if (member.IsConstructRepairable)
+            sb.Append("\nConstruct: Repair healing supported");
+
+        var parts = new List<string>(3);
+        if (member.PositiveHealingMultiplier is float posM && float.IsFinite(posM))
+            parts.Add(FormatChannelMultiplier("Pos", posM, member.PositiveHealingAmp));
+        if (member.NegativeHealingMultiplier is float negM && float.IsFinite(negM))
+            parts.Add(FormatChannelMultiplier("Neg", negM, member.NegativeHealingAmp));
+        if (member.RepairHealingMultiplier is float repM && float.IsFinite(repM))
+            parts.Add(FormatChannelMultiplier("Repair", repM, member.RepairHealingAmp));
+
+        if (parts.Count > 0)
+        {
+            sb.Append("\nHealing: ");
+            sb.Append(string.Join(", ", parts));
+        }
+
+        return sb.ToString();
+    }
+
+    private static string FormatChannelMultiplier(string label, float mult, int? amp)
+    {
+        string baseText = string.Create(CultureInfo.InvariantCulture, $"{label} {mult:0.##}x");
+        if (amp is int a && a != 0 && (mult > HealBlockMultiplierThreshold || a < 0))
+        {
+            string sign = a > 0 ? "+" : "";
+            return string.Create(CultureInfo.InvariantCulture, $"{baseText} ({sign}{a} amp)");
+        }
+        return baseText;
+    }
 
     public static bool IsPositiveHealBlocked(float? positiveHealingMultiplier) =>
         positiveHealingMultiplier is float mult

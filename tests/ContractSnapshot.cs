@@ -164,6 +164,21 @@ internal static class ContractSnapshot
             && !cdTracker.Evaluate(rotationSettings.QuickHealPriority[0], null, 100, 11.0).IsReady
             && cdTracker.Evaluate(rotationSettings.QuickHealPriority[1], null, 100, 11.0).IsReady;
 
+        var selfOnlyEntry = new QuickCastEntry(1, 2, 0u, "Primal Scream", 0.0, true) { SelfOnly = true };
+        bool selfOnlyOk = HealerAbilityClassifier.InferDefaultSelfOnly("Primal Scream")
+            && !HealerAbilityClassifier.InferDefaultSelfOnly("Heal")
+            && HealerAbilityClassifier.HasCompatibleHealEntry(triageMembers[0], [selfOnlyEntry], selfCharacterId: 1)
+            && !HealerAbilityClassifier.HasCompatibleHealEntry(actionableSnap, [selfOnlyEntry], selfCharacterId: 1);
+
+        var fleshyAmpProfile = LifeStatusEvaluator.EvaluateHealingProfile(1.0f, 1.0f, 0.0f, 155, 15, 15, 0x200000UL, 0);
+        var modernUndeadProfile = LifeStatusEvaluator.EvaluateHealingProfile(0.5f, -1.0f, 0.0f, 50, 120, 0, 0x400UL, 0);
+        bool healAmpOk = !fleshyAmpProfile.IsUndeadForm
+            && MathF.Abs(fleshyAmpProfile.PositiveHealingMultiplier!.Value - 2.55f) < 0.001f
+            && MathF.Abs(fleshyAmpProfile.NegativeHealingMultiplier!.Value) < 0.001f
+            && modernUndeadProfile.IsUndeadForm
+            && MathF.Abs(modernUndeadProfile.PositiveHealingMultiplier!.Value - 0.75f) < 0.001f
+            && MathF.Abs(modernUndeadProfile.NegativeHealingMultiplier!.Value - 2.20f) < 0.001f;
+
         var features = new SortedDictionary<string, object>
         {
             ["banner.primary-low"] = low.PrimaryText,
@@ -238,7 +253,11 @@ internal static class ContractSnapshot
             ["settings.per-character-key-sanitize"] = charKeyOk,
             ["dh5.spell-did-defaults-zero"] = settings.QuickHealSpellDid == 0 && settings.QuickRaiseSpellDid == 0,
             ["dh5.quick-cast-priority-rotation"] = rotationOk,
-            ["dh5.quick-cast-priority-max-entries"] = Settings.MaxQuickCastPriorityEntries
+            ["dh5.quick-cast-priority-max-entries"] = Settings.MaxQuickCastPriorityEntries,
+            ["raid-hud.scale-default"] = settings.RaidHudScale,
+            ["raid-hud.opacity-default"] = settings.RaidHudOpacity,
+            ["dh5.quick-heal-self-only"] = selfOnlyOk,
+            ["triage.heal-amp-and-signed-negative"] = healAmpOk
         };
 
         string fullPath = Path.GetFullPath(path);

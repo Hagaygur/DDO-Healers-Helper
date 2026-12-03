@@ -30,6 +30,11 @@ internal static class Program
     private const uint PositiveDamageVulnerabilityPropertyId = 0x10000B60u;
     private const uint NegativeDamageVulnerabilityPropertyId = 0x10000B5Cu;
     private const uint RepairDamageVulnerabilityPropertyId = 0x10001CDEu;
+    private const uint HealingAmplificationPositivePropertyId = 0x10009A46u;
+    private const uint HealingAmplificationNegativePropertyId = 0x10009A47u;
+    private const uint HealingAmplificationRepairPropertyId = 0x10009A45u;
+    private const uint CreatureGenusPropertyId = 0x10000ABCu;
+    private const uint NegativeNoReductionPropertyId = 0x1000BB5Cu;
     private const uint DeathIsResurrectWardedPropertyId = 0x1000CD04u;
 
     // Official DH 5 Issuer public keys (DungeonHelper.Common.Trust.IssuerKeys.All) for standalone verification.
@@ -928,7 +933,8 @@ internal static class Program
                 MaxHitPoints = 300,
                 LifeStateValue = mock.LifeStateIncap,
                 PositiveHealingMultiplier = 0.0f,
-                NegativeHealingMultiplier = 1.0f,
+                NegativeHealingMultiplier = -1.0f,
+                CreatureGenus = 0x400UL,
                 Region = 1,
                 InstanceId = 42,
                 LandblockX = 10,
@@ -1772,9 +1778,9 @@ internal static class Program
             mSettings.GetType().GetProperty("QuickHealPriority")!.SetValue(mSettings, multiHealArr);
             engineType.GetMethod("SaveSettings")!.Invoke(engine, new[] { mSettings });
 
-            var livingAlly = new MockActor { Id = 0x0200000000000051UL, Name = "LivingAlly", HitPoints = 40, MaxHitPoints = 200, LifeStateValue = mock.LifeStateAlive, PositiveHealingMultiplier = 1f, NegativeHealingMultiplier = 0f, RepairHealingMultiplier = 0f, Position = new Vector3(5f, 0f, 0f) };
-            var undeadAlly = new MockActor { Id = 0x0200000000000052UL, Name = "UndeadLich", HitPoints = 40, MaxHitPoints = 200, LifeStateValue = mock.LifeStateAlive, PositiveHealingMultiplier = 0f, NegativeHealingMultiplier = 1f, RepairHealingMultiplier = 0f, Position = new Vector3(5f, 0f, 0f) };
-            var warforgedAlly = new MockActor { Id = 0x0200000000000053UL, Name = "Bladeforged", HitPoints = 40, MaxHitPoints = 200, LifeStateValue = mock.LifeStateAlive, PositiveHealingMultiplier = 0f, NegativeHealingMultiplier = 0f, RepairHealingMultiplier = 1f, Position = new Vector3(5f, 0f, 0f) };
+            var livingAlly = new MockActor { Id = 0x0200000000000051UL, Name = "LivingAlly", HitPoints = 40, MaxHitPoints = 200, LifeStateValue = mock.LifeStateAlive, PositiveHealingMultiplier = 1f, NegativeHealingMultiplier = 1f, RepairHealingMultiplier = 0f, CreatureGenus = 0x200000UL, Position = new Vector3(5f, 0f, 0f) };
+            var undeadAlly = new MockActor { Id = 0x0200000000000052UL, Name = "UndeadLich", HitPoints = 40, MaxHitPoints = 200, LifeStateValue = mock.LifeStateAlive, PositiveHealingMultiplier = 0f, NegativeHealingMultiplier = -1f, RepairHealingMultiplier = 0f, CreatureGenus = 0x400UL, Position = new Vector3(5f, 0f, 0f) };
+            var warforgedAlly = new MockActor { Id = 0x0200000000000053UL, Name = "Bladeforged", HitPoints = 40, MaxHitPoints = 200, LifeStateValue = mock.LifeStateAlive, PositiveHealingMultiplier = 0f, NegativeHealingMultiplier = 1f, RepairHealingMultiplier = 1f, CreatureGenus = 0x800000000UL, Position = new Vector3(5f, 0f, 0f) };
 
             mock.SetPartyMembers([livingAlly, undeadAlly, warforgedAlly]);
             await (Task)tickOnce.Invoke(engine, null)!;
@@ -2355,6 +2361,220 @@ internal static class Program
             }
             Console.WriteLine("PASS Scenario N3: Passive post-cast UpdateAsync cooldown timer learning (Quick-Cast & OnHotbarUsage + 0x10001DCF union), non-timer double rejection, & UpdateProperties enforcement");
 
+            // Scenario O: v1.8.0 Triage HUD Scale/Opacity chat commands + persistence & SelfOnly Quick-Heal routing!
+            await mock.InvokeChatCommandAsync("hh", "raid on");
+            await mock.InvokeChatCommandAsync("hh", "raidscale 1.35");
+            await mock.InvokeChatCommandAsync("hh", "raidopacity 60");
+            object oSet1 = getSettingsMethod.Invoke(engine, null)!;
+            double oScale1 = (double)oSet1.GetType().GetProperty("RaidHudScale")!.GetValue(oSet1)!;
+            int oOp1 = (int)oSet1.GetType().GetProperty("RaidHudOpacity")!.GetValue(oSet1)!;
+            if (Math.Abs(oScale1 - 1.35) > 0.001 || oOp1 != 153)
+                throw new Exception($"Scenario O: /hh raidscale 1.35 / raidopacity 60 failed (scale={oScale1}, opacity={oOp1})");
+
+            await mock.InvokeChatCommandAsync("hh", "raid scale 0.80");
+            await mock.InvokeChatCommandAsync("hh", "raid opacity 95");
+            await Task.Delay(320);
+            using (var oDoc = JsonDocument.Parse(File.ReadAllText(charProfilePath)))
+            {
+                if (Math.Abs(oDoc.RootElement.GetProperty("RaidHudScale").GetDouble() - 0.80) > 0.001
+                    || oDoc.RootElement.GetProperty("RaidHudOpacity").GetInt32() != 242)
+                {
+                    throw new Exception("Scenario O: /hh raid scale/opacity did not persist RaidHudScale=0.80 & RaidHudOpacity=242");
+                }
+            }
+
+            // SelfOnly Quick-Heal routing: #1 Primal Scream (SelfOnly=true, B8S3) + #2 Ally Heal (SelfOnly=false, B8S4).
+            PropertyInfo selfOnlyProp = scrollQcEntryType.GetProperty("SelfOnly")!;
+            object primalEntry = Activator.CreateInstance(scrollQcEntryType, 8, 3, 0u, "Primal Scream", 0.0, true)!;
+            selfOnlyProp.SetValue(primalEntry, true);
+            object allyHealEntryO = Activator.CreateInstance(scrollQcEntryType, 8, 4, 0u, "Heal", 0.0, true)!;
+            selfOnlyProp.SetValue(allyHealEntryO, false);
+
+            Array oMixedArr = Array.CreateInstance(scrollQcEntryType, 2);
+            oMixedArr.SetValue(primalEntry, 0);
+            oMixedArr.SetValue(allyHealEntryO, 1);
+            object oMixedSettings = getSettingsMethod.Invoke(engine, null)!;
+            oMixedSettings.GetType().GetProperty("QuickHealPriority")!.SetValue(oMixedSettings, oMixedArr);
+            saveSettingsMethod.Invoke(engine, new[] { oMixedSettings });
+
+            mock.Self.HitPoints = 80;
+            mock.Self.MaxHitPoints = 300;
+            mock.Self.PositiveHealingMultiplier = 1f;
+            nInjured.HitPoints = 60;
+            nInjured.MaxHitPoints = 300;
+            mock.SetPartyMembers([nInjured]);
+            await (Task)tickOnce.Invoke(engine, null)!;
+
+            Array oMembers = (Array)getMembersMethod.Invoke(engine, null)!;
+            object oSelfSnap = oMembers.Cast<object>().First(m => (ulong)m.GetType().GetProperty("Id")!.GetValue(m)! == mock.Self.Id);
+            object oAllySnap = oMembers.Cast<object>().First(m => (ulong)m.GetType().GetProperty("Id")!.GetValue(m)! == nInjured.Id);
+
+            // Casting on ally skips #1 Primal Scream (SelfOnly) and casts #2 Heal (B8S4 -> Bar0=7, Slot0=3)!
+            mock.InvokeHotbarCalls.Clear();
+            object[] oAllyArgs = [oAllySnap, null!];
+            bool oAllyOk = (bool)qcMemberM.Invoke(engine, oAllyArgs)!;
+            if (!oAllyOk || mock.InvokeHotbarCalls.Count != 1 || mock.InvokeHotbarCalls[0] != (7u, 3u, nInjured.Id))
+                throw new Exception($"Scenario O: Ally Quick-Cast should skip SelfOnly #1 and cast #2 Heal (B8S4), got ok={oAllyOk}, calls={mock.InvokeHotbarCalls.Count}, summary='{oAllyArgs[1]}'");
+
+            // Casting on Self uses #1 Primal Scream (B8S3 -> Bar0=7, Slot0=2)!
+            mock.InvokeHotbarCalls.Clear();
+            object[] oSelfArgs = [oSelfSnap, null!];
+            bool oSelfOk = (bool)qcMemberM.Invoke(engine, oSelfArgs)!;
+            if (!oSelfOk || mock.InvokeHotbarCalls.Count != 1 || mock.InvokeHotbarCalls[0] != (7u, 2u, mock.Self.Id))
+                throw new Exception($"Scenario O: Self Quick-Cast should cast SelfOnly #1 Primal Scream (B8S3), got ok={oSelfOk}, calls={mock.InvokeHotbarCalls.Count}, summary='{oSelfArgs[1]}'");
+
+            // Chain with ONLY SelfOnly Primal Scream: CanHealMemberWithConfiguredChain(ally) == false, (self) == true!
+            Array oSelfOnlyArr = Array.CreateInstance(scrollQcEntryType, 1);
+            oSelfOnlyArr.SetValue(primalEntry, 0);
+            object oSelfOnlySettings = getSettingsMethod.Invoke(engine, null)!;
+            oSelfOnlySettings.GetType().GetProperty("QuickHealPriority")!.SetValue(oSelfOnlySettings, oSelfOnlyArr);
+            saveSettingsMethod.Invoke(engine, new[] { oSelfOnlySettings });
+
+            MethodInfo canHealMethod = engineType.GetMethod("CanHealMemberWithConfiguredChain", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!;
+            bool canHealAlly = (bool)canHealMethod.Invoke(engine, [oAllySnap])!;
+            bool canHealSelf = (bool)canHealMethod.Invoke(engine, [oSelfSnap])!;
+            if (canHealAlly || !canHealSelf)
+                throw new Exception($"Scenario O: SelfOnly-only chain must report CanHeal(ally)=false & CanHeal(self)=true (got ally={canHealAlly}, self={canHealSelf})");
+
+            mock.InvokeHotbarCalls.Clear();
+            object[] oAllyBlockedArgs = [oAllySnap, null!];
+            bool oAllyBlockedOk = (bool)qcMemberM.Invoke(engine, oAllyBlockedArgs)!;
+            if (oAllyBlockedOk || !((string)oAllyBlockedArgs[1]).Contains("self-only", StringComparison.OrdinalIgnoreCase))
+                throw new Exception($"Scenario O: Ally Quick-Cast with only SelfOnly heals should skip with 'self-only' reason, got ok={oAllyBlockedOk}, summary='{oAllyBlockedArgs[1]}'");
+
+            // With ONLY SelfOnly heals, hurt ally (20% HP) < hurt self (27% HP): QuickCastCriticalNow skips ally and heals Self!
+            object oIncludeSelfSettings = getSettingsMethod.Invoke(engine, null)!;
+            oIncludeSelfSettings.GetType().GetProperty("IncludeSelfInPartyMode")!.SetValue(oIncludeSelfSettings, true);
+            oIncludeSelfSettings.GetType().GetProperty("HpThresholdPercent")!.SetValue(oIncludeSelfSettings, 50);
+            saveSettingsMethod.Invoke(engine, new[] { oIncludeSelfSettings });
+            await (Task)tickOnce.Invoke(engine, null)!;
+
+            mock.InvokeHotbarCalls.Clear();
+            object[] oCritArgs = [null!];
+            bool oCritOk = (bool)engineType.GetMethod("QuickCastCriticalNow")!.Invoke(engine, oCritArgs)!;
+            if (!oCritOk || mock.InvokeHotbarCalls.Count != 1 || mock.InvokeHotbarCalls[0] != (7u, 2u, mock.Self.Id))
+                throw new Exception($"Scenario O: QuickCastCriticalNow with only SelfOnly heals should skip 20% ally and heal hurt Self (B8S3), got ok={oCritOk}, calls={mock.InvokeHotbarCalls.Count}, summary='{oCritArgs[0]}'");
+            Console.WriteLine("PASS Scenario O: Triage HUD scale/opacity chat commands & persistence + SelfOnly Quick-Heal routing, critical-target skip, & triage isolation");
+
+            // Scenario P: v1.8.0 Healing Amplification (0x10009A46/47/45), signed Negative_DamageVulnerability (0x10000B5C),
+            //             Creature_Genus (0x10000ABC), Negative_NoReduction (0x1000BB5C), & 0x79000054 static-weenie trap defense!
+            mock.Self.PositiveHealingMultiplier = 1.0f;
+            mock.Self.NegativeHealingMultiplier = 1.0f; // Positive = Negative DAMAGE on living fleshy!
+            mock.Self.RepairHealingMultiplier = 0.0f;
+            mock.Self.PositiveHealingAmp = 155;
+            mock.Self.NegativeHealingAmp = 15; // Epic Past Life non-enabling amp
+            mock.Self.RepairHealingAmp = 15;   // Epic Past Life non-enabling amp
+            mock.Self.CreatureGenus = 0x200000UL; // Humanoid
+            mock.Self.NegativeNoReduction = 0;
+
+            var pModernLich = new MockActor
+            {
+                Id = 0x0200000000000601UL,
+                Name = "ModernPaleMaster",
+                HitPoints = 100,
+                MaxHitPoints = 300,
+                LifeStateValue = mock.LifeStateAlive,
+                PositiveHealingMultiplier = 0.5f,
+                NegativeHealingMultiplier = -1.0f, // Negative = Negative HEALING!
+                RepairHealingMultiplier = 0.0f,
+                PositiveHealingAmp = 50,
+                NegativeHealingAmp = 120,
+                CreatureGenus = 0x400UL, // Undead
+                Position = new Vector3(5f, 0f, 0f)
+            };
+            var pRemoteTrapAlly = new MockActor
+            {
+                Id = 0x0200000000000602UL,
+                Name = "RemoteUnreplicated",
+                HitPoints = 150,
+                MaxHitPoints = 300,
+                LifeStateValue = mock.LifeStateAlive,
+                // All dynamic healing/amp/genus properties are NULL in InstanceProperties, while GetProperty leaks 0x79000054 RepairVuln=1.0!
+                PositiveHealingMultiplier = null,
+                NegativeHealingMultiplier = null,
+                RepairHealingMultiplier = null,
+                SimulateWeenieStaticRepairTrap = true,
+                Position = new Vector3(8f, 0f, 0f)
+            };
+            var pZeroAmpFleshy = new MockActor
+            {
+                Id = 0x0200000000000603UL,
+                Name = "ZeroAmpHumanoid",
+                HitPoints = 180,
+                MaxHitPoints = 300,
+                LifeStateValue = mock.LifeStateAlive,
+                // Unmodified PosVuln/NegVuln absent from InstanceProperties; only Humanoid Traits RepVuln=0 is dynamic!
+                PositiveHealingMultiplier = null,
+                NegativeHealingMultiplier = null,
+                RepairHealingMultiplier = 0.0f,
+                Position = new Vector3(9f, 0f, 0f)
+            };
+
+            mock.SetPartyMembers([pModernLich, pRemoteTrapAlly, pZeroAmpFleshy]);
+            mock.SelfUpdatePropertiesCalls.Clear();
+            await (Task)tickOnce.Invoke(engine, null)!;
+
+            if (!mock.SelfUpdatePropertiesCalls.Any(arr =>
+                    arr.Contains(HealingAmplificationPositivePropertyId)
+                    && arr.Contains(HealingAmplificationNegativePropertyId)
+                    && arr.Contains(HealingAmplificationRepairPropertyId)
+                    && arr.Contains(CreatureGenusPropertyId)
+                    && arr.Contains(NegativeNoReductionPropertyId)))
+            {
+                throw new Exception("Scenario P: Wave 2 UpdateProperties did not hydrate all 5 new Heal Amp / Genus / Negative_NoReduction properties");
+            }
+
+            Array pMembers = (Array)getMembersMethod.Invoke(engine, null)!;
+            object pSelfSnap = pMembers.Cast<object>().First(m => (ulong)m.GetType().GetProperty("Id")!.GetValue(m)! == mock.Self.Id);
+            object pLichSnap = pMembers.Cast<object>().First(m => (ulong)m.GetType().GetProperty("Id")!.GetValue(m)! == pModernLich.Id);
+            object pRemoteSnap = pMembers.Cast<object>().First(m => (ulong)m.GetType().GetProperty("Id")!.GetValue(m)! == pRemoteTrapAlly.Id);
+
+            float? pSelfPos = (float?)pSelfSnap.GetType().GetProperty("PositiveHealingMultiplier")!.GetValue(pSelfSnap);
+            float? pSelfNeg = (float?)pSelfSnap.GetType().GetProperty("NegativeHealingMultiplier")!.GetValue(pSelfSnap);
+            float? pSelfRep = (float?)pSelfSnap.GetType().GetProperty("RepairHealingMultiplier")!.GetValue(pSelfSnap);
+            bool pSelfUndead = (bool)pSelfSnap.GetType().GetProperty("IsUndeadForm")!.GetValue(pSelfSnap)!;
+            if (pSelfPos is null || MathF.Abs(pSelfPos.Value - 2.55f) > 0.001f
+                || pSelfNeg is null || MathF.Abs(pSelfNeg.Value) > 0.001f
+                || pSelfRep is null || MathF.Abs(pSelfRep.Value) > 0.001f
+                || pSelfUndead)
+            {
+                throw new Exception($"Scenario P: Living fleshy Self expected Pos=2.55x, Neg=0x, Rep=0x, Undead=false; got Pos={pSelfPos}, Neg={pSelfNeg}, Rep={pSelfRep}, Undead={pSelfUndead}");
+            }
+
+            Type lifeEvalType = engineType.Assembly.GetType("VoK.HealersHelper.LifeStatusEvaluator")!;
+            MethodInfo fmtTipMethod = lifeEvalType.GetMethod("FormatHealingProfileTooltipLines", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)!;
+            string pSelfTip = (string)fmtTipMethod.Invoke(null, [pSelfSnap, false])!;
+            if (!pSelfTip.Contains("Healing: Pos 2.55x (+155 amp), Neg 0x, Repair 0x", StringComparison.Ordinal)
+                || pSelfTip.Contains("(+15 amp)", StringComparison.Ordinal))
+            {
+                throw new Exception($"Scenario P: Unexpected fleshy Self tooltip: '{pSelfTip}'");
+            }
+
+            float? pLichPos = (float?)pLichSnap.GetType().GetProperty("PositiveHealingMultiplier")!.GetValue(pLichSnap);
+            float? pLichNeg = (float?)pLichSnap.GetType().GetProperty("NegativeHealingMultiplier")!.GetValue(pLichSnap);
+            bool pLichUndead = (bool)pLichSnap.GetType().GetProperty("IsUndeadForm")!.GetValue(pLichSnap)!;
+            if (!pLichUndead || pLichPos is null || MathF.Abs(pLichPos.Value - 0.75f) > 0.001f
+                || pLichNeg is null || MathF.Abs(pLichNeg.Value - 2.20f) > 0.001f)
+            {
+                throw new Exception($"Scenario P: Modern Pale Master expected Undead=true, Pos=0.75x, Neg=2.20x; got Undead={pLichUndead}, Pos={pLichPos}, Neg={pLichNeg}");
+            }
+
+            float? pRemoteRep = (float?)pRemoteSnap.GetType().GetProperty("RepairHealingMultiplier")!.GetValue(pRemoteSnap);
+            bool pRemoteConstruct = (bool)pRemoteSnap.GetType().GetProperty("IsConstructRepairable")!.GetValue(pRemoteSnap)!;
+            string pRemoteTip = (string)fmtTipMethod.Invoke(null, [pRemoteSnap, false])!;
+            if (pRemoteRep.HasValue || pRemoteConstruct || pRemoteTip.Contains("Healing:", StringComparison.Ordinal))
+            {
+                throw new Exception($"Scenario P: Static-weenie 0x79000054 RepairVuln=1.0 leaked onto remote un-replicated ally (rep={pRemoteRep}, construct={pRemoteConstruct}, tip='{pRemoteTip}')");
+            }
+
+            object pZeroAmpSnap = pMembers.Cast<object>().First(m => (ulong)m.GetType().GetProperty("Id")!.GetValue(m)! == pZeroAmpFleshy.Id);
+            string pZeroAmpTip = (string)fmtTipMethod.Invoke(null, [pZeroAmpSnap, false])!;
+            if (!pZeroAmpTip.Contains("Healing: Pos 1x, Neg 0x, Repair 0x", StringComparison.Ordinal))
+            {
+                throw new Exception($"Scenario P: Unmodified-weenie 0-amp fleshy expected 'Healing: Pos 1x, Neg 0x, Repair 0x', got '{pZeroAmpTip}'");
+            }
+            Console.WriteLine("PASS Scenario P: 12-prop Wave 2 Heal Amp hydration, Pos 2.55x (+155 amp) / Neg 0x fleshy tooltip, Modern Undead 0.75x/2.2x, 0-amp Weenie default, & 0x79000054 trap defense");
+
             // Scenario J: Logout reloads shared healers-helper.json (preventing character-profile contamination),
             //             then re-login + immediate debounced save flush on Dispose()!
             await mock.InvokeChatCommandAsync("hh", "hp 73");
@@ -2441,6 +2661,12 @@ internal static class Program
         public float? PositiveHealingMultiplier { get; set; }
         public float? NegativeHealingMultiplier { get; set; }
         public float? RepairHealingMultiplier { get; set; }
+        public int? PositiveHealingAmp { get; set; }
+        public int? NegativeHealingAmp { get; set; }
+        public int? RepairHealingAmp { get; set; }
+        public ulong? CreatureGenus { get; set; }
+        public int? NegativeNoReduction { get; set; }
+        public bool SimulateWeenieStaticRepairTrap { get; set; }
         public int? ResurrectWarded { get; set; }
         public byte Region { get; set; } = 1;
         public uint InstanceId { get; set; } = 1;
@@ -3242,7 +3468,28 @@ internal static class Program
                 })
                 : null;
 
-            object? LookupProperty(uint id)
+            object? MakeIntProp(uint pid, int? val) => val is int v
+                ? CreateProxy(int32PropType, (pm, _) => pm.Name switch
+                {
+                    "get_PropertyId" => pid,
+                    "get_Int32Value" => (int?)v,
+                    "get_Value" => v,
+                    _ => DefaultFor(pm.ReturnType)
+                })
+                : null;
+
+            Type bitFieldPropType = Sdk.GetType("VoK.Sdk.Properties.IBitFieldProperty")!;
+            object? MakeGenusProp() => actor.CreatureGenus is ulong g
+                ? CreateProxy(bitFieldPropType, (pm, _) => pm.Name switch
+                {
+                    "get_PropertyId" => CreatureGenusPropertyId,
+                    "get_RawValue" => (long?)unchecked((long)g),
+                    "get_Value" => g,
+                    _ => DefaultFor(pm.ReturnType)
+                })
+                : null;
+
+            object? LookupProperty(uint id, bool includeWeenieStaticFallback = false)
             {
                 if (actor.DoubleProps.TryGetValue(id, out double dv))
                 {
@@ -3277,7 +3524,7 @@ internal static class Program
                     });
                 }
 
-                return id switch
+                object? dynamicHit = id switch
                 {
                     LifeStatePropertyId => MakeLifeProp(),
                     SoulStonePropertyId => MakeSoulStoneProp(),
@@ -3285,7 +3532,23 @@ internal static class Program
                     PositiveDamageVulnerabilityPropertyId => MakeFloatProp(PositiveDamageVulnerabilityPropertyId, actor.PositiveHealingMultiplier),
                     NegativeDamageVulnerabilityPropertyId => MakeFloatProp(NegativeDamageVulnerabilityPropertyId, actor.NegativeHealingMultiplier),
                     RepairDamageVulnerabilityPropertyId => MakeFloatProp(RepairDamageVulnerabilityPropertyId, actor.RepairHealingMultiplier),
+                    HealingAmplificationPositivePropertyId => MakeIntProp(HealingAmplificationPositivePropertyId, actor.PositiveHealingAmp),
+                    HealingAmplificationNegativePropertyId => MakeIntProp(HealingAmplificationNegativePropertyId, actor.NegativeHealingAmp),
+                    HealingAmplificationRepairPropertyId => MakeIntProp(HealingAmplificationRepairPropertyId, actor.RepairHealingAmp),
+                    CreatureGenusPropertyId => MakeGenusProp(),
+                    NegativeNoReductionPropertyId => MakeIntProp(NegativeNoReductionPropertyId, actor.NegativeNoReduction),
                     DeathIsResurrectWardedPropertyId => MakeResurrectWardedProp(),
+                    _ => null
+                };
+                if (dynamicHit is not null || !includeWeenieStaticFallback || !actor.SimulateWeenieStaticRepairTrap)
+                    return dynamicHit;
+
+                // Simulates live DDO base Player template (0x79000054) leaking RepairVuln=1.0 via IEntity.GetProperty!
+                return id switch
+                {
+                    PositiveDamageVulnerabilityPropertyId => MakeFloatProp(PositiveDamageVulnerabilityPropertyId, 1.0f),
+                    NegativeDamageVulnerabilityPropertyId => MakeFloatProp(NegativeDamageVulnerabilityPropertyId, 1.0f),
+                    RepairDamageVulnerabilityPropertyId => MakeFloatProp(RepairDamageVulnerabilityPropertyId, 1.0f),
                     _ => null
                 };
             }
@@ -3354,7 +3617,7 @@ internal static class Program
                 "get_Location" => actor.Position.HasValue ? CreateLocationProxy(actor) : null,
                 "get_Position" => actor.Position,
                 "get_InstanceProperties" => propColl,
-                "GetProperty" when args is { Length: 1 } => LookupProperty((uint)args[0]!),
+                "GetProperty" when args is { Length: 1 } => LookupProperty((uint)args[0]!, includeWeenieStaticFallback: true),
                 "UpdateProperties" => HandleUpdateProperties(actor.Id, args),
                 "UpdateAsync" => HandleUpdateAsync(actor.Id),
                 _ => DefaultFor(m.ReturnType)

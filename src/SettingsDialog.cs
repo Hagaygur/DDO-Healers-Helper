@@ -738,6 +738,8 @@ internal sealed class SettingsDialog : Form
             _settings.RaidHudDefaultSchemaVersion = live.RaidHudDefaultSchemaVersion;
             _settings.RaidHudX = live.RaidHudX;
             _settings.RaidHudY = live.RaidHudY;
+            _settings.RaidHudScale = live.RaidHudScale;
+            _settings.RaidHudOpacity = live.RaidHudOpacity;
             _settings.QuickHealHotbar = live.QuickHealHotbar;
             _settings.QuickHealSlot = live.QuickHealSlot;
             _settings.QuickRaiseHotbar = live.QuickRaiseHotbar;

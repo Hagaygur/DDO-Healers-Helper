@@ -43,6 +43,8 @@ internal static class Program
         TestQuickCastPriorityRotationAndCooldownTracker();
         TestDynamicTextFitterAndSmoothWidth();
         TestRaidHudSchemaMigrationMetamagicsAndHealChannels();
+        TestRaidHudScaleOpacityAndSelfOnlyQuickHeals();
+        TestHealingAmplificationSignedNegativeAndTooltipFormatting();
 
         Console.WriteLine($"{_count} checks passed.");
         if (_count < 35) throw new Exception($"Expected >= 35 assertions, ran {_count}");
@@ -2404,5 +2406,460 @@ internal static class Program
             isHealCompatible: m => HealerAbilityClassifier.HasCompatibleHealEntry(m, multiChannelChain));
         Assert(evalUndead.Severity == BannerSeverity.LowHp && evalUndead.AlertPlayerId == undead.Id,
             "HealerState.Evaluate alerts on low Undead ally when healer has Negative heal configured");
+    }
+
+    private static void TestRaidHudScaleOpacityAndSelfOnlyQuickHeals()
+    {
+        // 1. RaidHudScale & RaidHudOpacity defaults, validation/clamping, Copy(), and SettingsInput helpers.
+        var def = new Settings();
+        Assert(Math.Abs(def.RaidHudScale - Settings.DefaultRaidHudScale) < 0.001
+               && def.RaidHudOpacity == Settings.DefaultRaidHudOpacity
+               && SettingsInput.RaidHudOpacityToPercent(def.RaidHudOpacity) == 88,
+            "Settings default RaidHudScale (1.0x) and RaidHudOpacity (224 / 88%) preserve baseline look");
+
+        var invalid = new Settings
+        {
+            RaidHudScale = double.NaN,
+            RaidHudOpacity = 5
+        };
+        invalid.Validate();
+        Assert(Math.Abs(invalid.RaidHudScale - Settings.DefaultRaidHudScale) < 0.001
+               && invalid.RaidHudOpacity == Settings.MinRaidHudOpacity,
+            "Settings.Validate resets non-finite RaidHudScale to default and clamps low RaidHudOpacity to MinRaidHudOpacity");
+
+        var extremes = new Settings
+        {
+            RaidHudScale = 9.99,
+            RaidHudOpacity = 999
+        };
+        extremes.Validate();
+        Assert(Math.Abs(extremes.RaidHudScale - Settings.MaxRaidHudScale) < 0.001
+               && extremes.RaidHudOpacity == Settings.MaxRaidHudOpacity,
+            "Settings.Validate clamps high RaidHudScale to 2.00 and RaidHudOpacity to 255");
+
+        var lowScale = new Settings { RaidHudScale = 0.10, RaidHudOpacity = 150 };
+        lowScale.Validate();
+        Assert(Math.Abs(lowScale.RaidHudScale - Settings.MinRaidHudScale) < 0.001 && lowScale.RaidHudOpacity == 150,
+            "Settings.Validate clamps low RaidHudScale to 0.60 while preserving valid RaidHudOpacity");
+
+        var copied = lowScale.Copy();
+        Assert(Math.Abs(copied.RaidHudScale - Settings.MinRaidHudScale) < 0.001 && copied.RaidHudOpacity == 150,
+            "Settings.Copy preserves RaidHudScale and RaidHudOpacity");
+
+        Assert(SettingsInput.TryRaidHudScale("1.35", out double parsedScale) && Math.Abs(parsedScale - 1.35) < 0.001
+               && !SettingsInput.TryRaidHudScale("0.59", out _)
+               && !SettingsInput.TryRaidHudScale("2.01", out _)
+               && !SettingsInput.TryRaidHudScale("NaN", out _),
+            "SettingsInput.TryRaidHudScale accepts 0.60..2.00 and rejects out-of-range or NaN");
+
+        bool opacityRoundTrips = true;
+        for (int pct = Settings.MinRaidHudOpacityPercent; pct <= Settings.MaxRaidHudOpacityPercent; pct++)
+        {
+            int b = SettingsInput.RaidHudOpacityFromPercent(pct);
+            if (SettingsInput.RaidHudOpacityToPercent(b) != pct)
+            {
+                opacityRoundTrips = false;
+                break;
+            }
+        }
+        Assert(opacityRoundTrips
+               && SettingsInput.TryRaidHudOpacityPercent("75%", out int op75) && SettingsInput.RaidHudOpacityToPercent(op75) == 75
+               && !SettingsInput.TryRaidHudOpacityPercent("14", out _)
+               && !SettingsInput.TryRaidHudOpacityPercent("101", out _),
+            "RaidHudOpacity percent conversion is strictly lossless across 15%..100% and rejects invalid inputs");
+
+        // 2. RaidHudLayout bounds & DynamicTextFitter zero-overflow across min..max scale & 1-col / 2-col viewports.
+        var layMin = RaidHudLayout.Compute(6, 1280f, 720f, 13f, 8f, 8f, 24f, 4f, Settings.MinRaidHudScale, Settings.MinRaidHudOpacity);
+        var layDef = RaidHudLayout.Compute(6, 1280f, 720f, 13f, 8f, 8f, 24f, 4f, Settings.DefaultRaidHudScale, Settings.DefaultRaidHudOpacity);
+        var layMax = RaidHudLayout.Compute(12, 1280f, 720f, 13f, 8f, 8f, 24f, 4f, Settings.MaxRaidHudScale, Settings.MaxRaidHudOpacity);
+        var layTinyVp = RaidHudLayout.Compute(12, 320f, 240f, 13f, 8f, 8f, 24f, 4f, Settings.MaxRaidHudScale, Settings.MaxRaidHudOpacity);
+
+        Assert(!layMin.TwoColumns && layMin.RowHeight >= 20f && layMin.RowHeight < layDef.RowHeight
+               && layMin.CardWidth < layDef.CardWidth && layMin.BaseRowFontSize < layDef.BaseRowFontSize
+               && layMin.EffectiveAlpha < layDef.EffectiveAlpha && layMin.TextAlpha >= 0.45f,
+            "RaidHudLayout scales smoothly downward at 0.60x / 15% opacity while keeping legible text alpha");
+        Assert(layMax.TwoColumns && layMax.Rows == 6 && layMax.RowHeight > layDef.RowHeight
+               && layMax.PanelWidth <= 1280f - 16f && layMax.PanelHeight <= 720f - 16f
+               && Math.Abs(layMax.EffectiveAlpha - 1.0f) < 0.001f,
+            "RaidHudLayout scales smoothly upward at 2.00x / 100% opacity in 2-column raid mode within viewport bounds");
+        Assert(layTinyVp.PanelWidth <= 320f - 16f && layTinyVp.PanelHeight <= 240f - 16f && layTinyVp.CardWidth >= 90f,
+            "RaidHudLayout clamps panel dimensions inside small viewports at max scale");
+
+        var fitter = new DynamicTextFitter();
+        static (float W, float H) LinearMeasure(string s, float px) => (s.Length * px * 0.56f, px * 1.15f);
+        foreach (var lay in new[] { layMin, layDef, layMax, layTinyVp })
+        {
+            float padX = Math.Clamp(7f * lay.Scale, 4f, 14f);
+            float innerW = Math.Max(40f, lay.CardWidth - (padX * 2f));
+            float availH = Math.Max(8f, lay.RowHeight - 5f);
+            var fitR = fitter.Fit("r." + lay.Scale, "88% +1200", lay.BaseRowFontSize, Math.Max(24f, innerW * 0.44f), availH, LinearMeasure);
+            var fitL = fitter.Fit("l." + lay.Scale, "[+ INCAP] ArchmageLongCharacterName", lay.BaseRowFontSize, Math.Max(20f, innerW - fitR.MeasuredWidth - 8f), availH, LinearMeasure);
+            Assert(fitR.MeasuredWidth <= Math.Max(24f, innerW * 0.44f) + 0.6f
+                   && fitL.MeasuredWidth <= Math.Max(20f, innerW - fitR.MeasuredWidth - 8f) + 0.6f
+                   && fitR.MeasuredHeight <= availH + 2.5f,
+                $"DynamicTextFitter fits Triage HUD labels without overflow at scale {lay.Scale:0.00}x (panel {lay.PanelWidth:0}px)");
+        }
+
+        uint scaledColor = RaidHudLayout.ScalePackedAlpha(0xFF112233u, 0.5f);
+        Assert((scaledColor & 0x00FFFFFFu) == 0x00112233u && ((scaledColor >> 24) & 0xFFu) == 128u,
+            "RaidHudLayout.ScalePackedAlpha scales alpha channel while preserving RGB");
+
+        // 3. SettingsStore JSON round-trip for RaidHudScale, RaidHudOpacity, and QuickCastEntry.SelfOnly (including legacy default).
+        string dir = Path.Combine(Path.GetTempPath(), "healers-helper-v180-settings-" + Guid.NewGuid());
+        try
+        {
+            Directory.CreateDirectory(dir);
+            var store = new SettingsStore(dir);
+
+            // Backwards-compat JSON without RaidHudScale, RaidHudOpacity, or SelfOnly on QuickCastEntry:
+            File.WriteAllText(store.ConfigPath,
+                """{"PluginEnabled":true,"RaidHudEnabled":true,"RaidHudDefaultSchemaVersion":1,"QuickHealPriority":[{"Hotbar":1,"Slot":1,"ActionDid":0,"Name":"Heal","CooldownSeconds":0,"Enabled":true}]}""");
+            Settings legacy = store.Load();
+            Assert(Math.Abs(legacy.RaidHudScale - 1.0) < 0.001
+                   && legacy.RaidHudOpacity == Settings.DefaultRaidHudOpacity
+                   && legacy.QuickHealPriority.Length == 1
+                   && !legacy.QuickHealPriority[0].SelfOnly,
+                "Legacy JSON defaults RaidHudScale=1.0, RaidHudOpacity=224, and QuickCastEntry.SelfOnly=false");
+
+            legacy.RaidHudScale = 1.45;
+            legacy.RaidHudOpacity = 128;
+            legacy.QuickHealPriority =
+            [
+                new QuickCastEntry(1, 2, 0u, "Primal Scream", 0.0, true) { SelfOnly = true },
+                new QuickCastEntry(1, 1, 0u, "Heal", 0.0, true) { SelfOnly = false }
+            ];
+            store.Save(legacy);
+            Settings rt = store.Load();
+            Assert(Math.Abs(rt.RaidHudScale - 1.45) < 0.001
+                   && rt.RaidHudOpacity == 128
+                   && rt.QuickHealPriority.Length == 2
+                   && rt.QuickHealPriority[0].SelfOnly
+                   && !rt.QuickHealPriority[1].SelfOnly,
+                "SettingsStore JSON round-trips RaidHudScale, RaidHudOpacity, and per-entry QuickCastEntry.SelfOnly");
+
+            Settings copyCheck = rt.Copy();
+            Assert(copyCheck.QuickHealPriority[0].SelfOnly && !copyCheck.QuickHealPriority[1].SelfOnly,
+                "Settings.Copy preserves QuickCastEntry.SelfOnly");
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, true);
+        }
+
+        // 4. Smart auto-detection for SelfOnly abilities (strictly self-only vs ally-targetable).
+        Assert(HealerAbilityClassifier.InferDefaultSelfOnly("Primal Scream")
+               && HealerAbilityClassifier.InferDefaultSelfOnly("Potion of Cure Serious Wounds")
+               && HealerAbilityClassifier.InferDefaultSelfOnly("Silver Flame Healing Potion")
+               && HealerAbilityClassifier.InferDefaultSelfOnly("Oil of Serious Repair")
+               && HealerAbilityClassifier.InferDefaultSelfOnly("Second Wind")
+               && HealerAbilityClassifier.InferDefaultSelfOnly("Blood Tribute")
+               && HealerAbilityClassifier.InferDefaultSelfOnly("Wholeness of Body")
+               && HealerAbilityClassifier.InferDefaultSelfOnly("Eternal Flask of Free Movement")
+               && HealerAbilityClassifier.InferDefaultSelfOnly("Elixir of Healing"),
+            "HealerAbilityClassifier.InferDefaultSelfOnly detects Primal Scream, potions, oils, elixirs, and strictly self-only heals");
+
+        Assert(!HealerAbilityClassifier.InferDefaultSelfOnly("Heal")
+               && !HealerAbilityClassifier.InferDefaultSelfOnly("Mass Heal")
+               && !HealerAbilityClassifier.InferDefaultSelfOnly("Cure Serious Wounds")
+               && !HealerAbilityClassifier.InferDefaultSelfOnly("Lay on Hands")
+               && !HealerAbilityClassifier.InferDefaultSelfOnly("Rejuvenation Cocoon")
+               && !HealerAbilityClassifier.InferDefaultSelfOnly("Renewal")
+               && !HealerAbilityClassifier.InferDefaultSelfOnly("Healing Pillar")
+               && !HealerAbilityClassifier.InferDefaultSelfOnly("Positive Energy Burst")
+               && !HealerAbilityClassifier.InferDefaultSelfOnly("Negative Energy Burst")
+               && !HealerAbilityClassifier.InferDefaultSelfOnly("Scroll of Heal")
+               && !HealerAbilityClassifier.InferDefaultSelfOnly("Reconstruct")
+               && !HealerAbilityClassifier.InferDefaultSelfOnly("Harm"),
+            "HealerAbilityClassifier.InferDefaultSelfOnly keeps ally-targetable & party AoE heals as SelfOnly=false");
+
+        // 5. SelfOnly triage & compatibility isolation (Self vs Ally).
+        var selfSnap = new WatchedMemberSnapshot(100, "HealerSelf", 40, 200, 0, true, false, PositiveHealingMultiplier: 1f);
+        var allySnap = new WatchedMemberSnapshot(200, "PartyAlly", 40, 200, 1, true, false, PositiveHealingMultiplier: 1f);
+        var selfOnlyEntry = new QuickCastEntry(1, 1, 0u, "Primal Scream", 0.0, true) { SelfOnly = true };
+        var allyHealEntry = new QuickCastEntry(1, 2, 0u, "Heal", 0.0, true) { SelfOnly = false };
+
+        Assert(selfSnap.IsSelf && !allySnap.IsSelf,
+            "WatchedMemberSnapshot.IsSelf identifies PartySlotIndex 0 as self and allies as non-self");
+        Assert(HealerAbilityClassifier.CanEntryTargetMember(selfOnlyEntry, selfSnap, 100)
+               && !HealerAbilityClassifier.CanEntryTargetMember(selfOnlyEntry, allySnap, 100)
+               && HealerAbilityClassifier.CanEntryTargetMember(allyHealEntry, allySnap, 100),
+            "CanEntryTargetMember permits SelfOnly entries on self and blocks them on allies");
+
+        QuickCastEntry[] selfOnlyChain = [selfOnlyEntry];
+        QuickCastEntry[] mixedChain = [selfOnlyEntry, allyHealEntry];
+        Assert(HealerAbilityClassifier.HasCompatibleHealEntry(selfSnap, selfOnlyChain, selfCharacterId: 100)
+               && !HealerAbilityClassifier.HasCompatibleHealEntry(allySnap, selfOnlyChain, selfCharacterId: 100)
+               && HealerAbilityClassifier.HasOnlySelfOnlyHeals(allySnap, selfOnlyChain, selfCharacterId: 100),
+            "SelfOnly Positive heal marks self healable but NEVER marks another living ally healable");
+        Assert(HealerAbilityClassifier.HasCompatibleHealEntry(selfSnap, mixedChain, selfCharacterId: 100)
+               && HealerAbilityClassifier.HasCompatibleHealEntry(allySnap, mixedChain, selfCharacterId: 100)
+               && !HealerAbilityClassifier.HasOnlySelfOnlyHeals(allySnap, mixedChain, selfCharacterId: 100),
+            "Mixed chain [SelfOnly #1, Ally #2] keeps both self and allies healable");
+
+        var selfOnlyState = new HealerState();
+        var alertWithSelfOnlyChain = selfOnlyState.Evaluate(
+            [selfSnap with { HitPoints = 180 }, allySnap],
+            new Settings(),
+            10.0,
+            isHealCompatible: m => HealerAbilityClassifier.HasCompatibleHealEntry(m, selfOnlyChain, selfCharacterId: 100));
+        Assert(alertWithSelfOnlyChain.Severity == BannerSeverity.None,
+            "HealerState.Evaluate skips low ally when healer only has SelfOnly heals configured");
+    }
+
+    private static void TestHealingAmplificationSignedNegativeAndTooltipFormatting()
+    {
+        // 1. Non-undead fleshy with +155 Positive Heal Amp + Epic Past Life +15 Neg/+15 Repair Amp:
+        //    In DDO client_gamelogic.dat, Negative_DamageVulnerability (+1.0) on living fleshies is Negative DAMAGE, NOT healing!
+        var fleshyProfile = LifeStatusEvaluator.EvaluateHealingProfile(
+            posVulnRaw: 1.0f,
+            negVulnRaw: 1.0f,
+            repVulnRaw: 0.0f,
+            posAmpRaw: 155,
+            negAmpRaw: 15,
+            repAmpRaw: 15,
+            creatureGenusRaw: 0x200000UL, // Humanoid
+            negativeNoReductionRaw: 0);
+        Assert(!fleshyProfile.IsUndeadForm
+               && !fleshyProfile.IsHealBlocked
+               && MathF.Abs(fleshyProfile.PositiveHealingMultiplier!.Value - 2.55f) < 0.001f
+               && MathF.Abs(fleshyProfile.NegativeHealingMultiplier!.Value) < 0.001f
+               && MathF.Abs(fleshyProfile.RepairHealingMultiplier!.Value) < 0.001f,
+            "EvaluateHealingProfile computes Pos 2.55x (+155 amp), Neg 0x (not +1x damage!), Repair 0x on living fleshy");
+
+        var fleshySnap = new WatchedMemberSnapshot(
+            1, "FleshySelf", 150, 300, 0, true, false,
+            IsHealBlocked: fleshyProfile.IsHealBlocked,
+            PositiveHealingMultiplier: fleshyProfile.PositiveHealingMultiplier,
+            NegativeHealingMultiplier: fleshyProfile.NegativeHealingMultiplier,
+            RepairHealingMultiplier: fleshyProfile.RepairHealingMultiplier)
+        {
+            ExplicitUndeadForm = fleshyProfile.IsUndeadForm,
+            BasePositiveHealingMultiplier = fleshyProfile.BasePositiveHealingMultiplier,
+            PositiveHealingAmp = fleshyProfile.PositiveHealingAmp,
+            NegativeHealingAmp = fleshyProfile.NegativeHealingAmp,
+            RepairHealingAmp = fleshyProfile.RepairHealingAmp
+        };
+        Assert(HealerAbilityClassifier.CanMemberReceiveChannel(fleshySnap, HealChannel.Positive)
+               && !HealerAbilityClassifier.CanMemberReceiveChannel(fleshySnap, HealChannel.Negative)
+               && !HealerAbilityClassifier.CanMemberReceiveChannel(fleshySnap, HealChannel.Repair)
+               && !fleshySnap.IsUndeadForm
+               && !fleshySnap.IsConstructRepairable,
+            "Living fleshy accepts Positive, rejects Negative & Repair, and is never flagged Undead or Construct");
+
+        string fleshyTip = LifeStatusEvaluator.FormatHealingProfileTooltipLines(fleshySnap, healBlockedByRouting: false);
+        Assert(fleshyTip.Contains("Healing: Pos 2.55x (+155 amp), Neg 0x, Repair 0x", StringComparison.Ordinal)
+               && !fleshyTip.Contains("(+15 amp)", StringComparison.Ordinal)
+               && !fleshyTip.Contains("Undead", StringComparison.Ordinal),
+            "Living fleshy tooltip shows real Pos 2.55x (+155 amp), Neg 0x, Repair 0x without Epic Past Life +15 amp noise on 0x channels");
+
+        // 2. Living fleshy hit by Cursed Wound (PosVuln=0, NegVuln=+1.0): heal-blocked, NOT falsely Undead!
+        var cursedProfile = LifeStatusEvaluator.EvaluateHealingProfile(
+            posVulnRaw: 0.0f, negVulnRaw: 1.0f, repVulnRaw: 0.0f,
+            posAmpRaw: 100, negAmpRaw: 0, repAmpRaw: 0,
+            creatureGenusRaw: 0x200000UL, negativeNoReductionRaw: 0);
+        Assert(cursedProfile.IsHealBlocked && !cursedProfile.IsUndeadForm
+               && MathF.Abs(cursedProfile.PositiveHealingMultiplier!.Value) < 0.001f
+               && MathF.Abs(cursedProfile.NegativeHealingMultiplier!.Value) < 0.001f,
+            "Cursed Wound on living fleshy sets IsHealBlocked=true without falsely flagging IsUndeadForm");
+
+        // 3. Living fleshy hit by Reaper: Plagued Touch (PosAmp = -1000): Pos clamps to 0x and tooltip explains (-1000 amp)!
+        var plaguedProfile = LifeStatusEvaluator.EvaluateHealingProfile(
+            posVulnRaw: 1.0f, negVulnRaw: 1.0f, repVulnRaw: 0.0f,
+            posAmpRaw: -1000, negAmpRaw: -1000, repAmpRaw: -1000,
+            creatureGenusRaw: 0x200000UL, negativeNoReductionRaw: 0);
+        var plaguedSnap = new WatchedMemberSnapshot(
+            2, "PlaguedTank", 80, 300, 1, true, false,
+            IsHealBlocked: plaguedProfile.IsHealBlocked,
+            PositiveHealingMultiplier: plaguedProfile.PositiveHealingMultiplier,
+            NegativeHealingMultiplier: plaguedProfile.NegativeHealingMultiplier,
+            RepairHealingMultiplier: plaguedProfile.RepairHealingMultiplier)
+        {
+            ExplicitUndeadForm = plaguedProfile.IsUndeadForm,
+            PositiveHealingAmp = plaguedProfile.PositiveHealingAmp,
+            NegativeHealingAmp = plaguedProfile.NegativeHealingAmp,
+            RepairHealingAmp = plaguedProfile.RepairHealingAmp
+        };
+        string plaguedTip = LifeStatusEvaluator.FormatHealingProfileTooltipLines(plaguedSnap, healBlockedByRouting: true);
+        Assert(plaguedProfile.IsHealBlocked && !plaguedProfile.IsUndeadForm
+               && plaguedTip.Contains("Pos 0x (-1000 amp)", StringComparison.Ordinal),
+            "Plagued Touch (-1000 amp) clamps Positive multiplier to 0x, blocks Positive, and displays (-1000 amp) in tooltip");
+
+        // 4. Modern Pale Master / Dark Apostate / Dhampir Undead (PosVuln=0.5, NegVuln=-1.0, Genus=Undead 0x400, PosAmp=50, NegAmp=120):
+        var modernUndeadProfile = LifeStatusEvaluator.EvaluateHealingProfile(
+            posVulnRaw: 0.5f, negVulnRaw: -1.0f, repVulnRaw: 0.0f,
+            posAmpRaw: 50, negAmpRaw: 120, repAmpRaw: 0,
+            creatureGenusRaw: 0x400UL, negativeNoReductionRaw: 0);
+        var modernUndeadSnap = new WatchedMemberSnapshot(
+            3, "Archlich", 100, 300, 2, true, false,
+            IsHealBlocked: modernUndeadProfile.IsHealBlocked,
+            PositiveHealingMultiplier: modernUndeadProfile.PositiveHealingMultiplier,
+            NegativeHealingMultiplier: modernUndeadProfile.NegativeHealingMultiplier,
+            RepairHealingMultiplier: modernUndeadProfile.RepairHealingMultiplier)
+        {
+            ExplicitUndeadForm = modernUndeadProfile.IsUndeadForm,
+            BasePositiveHealingMultiplier = modernUndeadProfile.BasePositiveHealingMultiplier,
+            PositiveHealingAmp = modernUndeadProfile.PositiveHealingAmp,
+            NegativeHealingAmp = modernUndeadProfile.NegativeHealingAmp,
+            RepairHealingAmp = modernUndeadProfile.RepairHealingAmp
+        };
+        string modernUndeadTip = LifeStatusEvaluator.FormatHealingProfileTooltipLines(modernUndeadSnap, healBlockedByRouting: false);
+        Assert(modernUndeadProfile.IsUndeadForm && !modernUndeadProfile.IsHealBlocked
+               && MathF.Abs(modernUndeadProfile.PositiveHealingMultiplier!.Value - 0.75f) < 0.001f
+               && MathF.Abs(modernUndeadProfile.NegativeHealingMultiplier!.Value - 2.20f) < 0.001f
+               && HealerAbilityClassifier.CanMemberReceiveChannel(modernUndeadSnap, HealChannel.Negative)
+               && HealerAbilityClassifier.CanMemberReceiveChannel(modernUndeadSnap, HealChannel.Positive)
+               && modernUndeadTip.Contains("Form: Undead (Negative heals; Positive 50% base)", StringComparison.Ordinal)
+               && modernUndeadTip.Contains("Pos 0.75x (+50 amp), Neg 2.2x (+120 amp), Repair 0x", StringComparison.Ordinal),
+            "Modern Undead shroud detects IsUndeadForm, computes Pos 0.75x & Neg 2.2x, and allows both Negative and 50%-base Positive");
+
+        // 5. Undead hit with Death to the Undying (Negative_NoReduction = 1): Negative healing blocked!
+        var deathUndyingProfile = LifeStatusEvaluator.EvaluateHealingProfile(
+            posVulnRaw: 0.5f, negVulnRaw: -1.0f, repVulnRaw: 0.0f,
+            posAmpRaw: 0, negAmpRaw: 120, repAmpRaw: 0,
+            creatureGenusRaw: 0x400UL, negativeNoReductionRaw: 1);
+        var deathUndyingSnap = new WatchedMemberSnapshot(
+            4, "DoomedLich", 100, 300, 3, true, false,
+            IsHealBlocked: deathUndyingProfile.IsHealBlocked,
+            PositiveHealingMultiplier: deathUndyingProfile.PositiveHealingMultiplier,
+            NegativeHealingMultiplier: deathUndyingProfile.NegativeHealingMultiplier,
+            RepairHealingMultiplier: deathUndyingProfile.RepairHealingMultiplier)
+        {
+            ExplicitUndeadForm = deathUndyingProfile.IsUndeadForm
+        };
+        Assert(deathUndyingProfile.IsUndeadForm
+               && MathF.Abs(deathUndyingProfile.NegativeHealingMultiplier!.Value) < 0.001f
+               && !HealerAbilityClassifier.CanMemberReceiveChannel(deathUndyingSnap, HealChannel.Negative),
+            "Negative_NoReduction (Death to the Undying) blocks Negative healing even on Undead");
+
+        // 6. Warforged Construct (PosVuln=0.5, NegVuln=+1.0, RepVuln=1.0, Genus=LivingConstruct, PosAmp=100, RepAmp=80):
+        var wfProfile = LifeStatusEvaluator.EvaluateHealingProfile(
+            posVulnRaw: 0.5f, negVulnRaw: 1.0f, repVulnRaw: 1.0f,
+            posAmpRaw: 100, negAmpRaw: 0, repAmpRaw: 80,
+            creatureGenusRaw: 0x800000000UL, negativeNoReductionRaw: 0);
+        var wfSnap = new WatchedMemberSnapshot(
+            5, "ForgedTank", 100, 300, 4, true, false,
+            IsHealBlocked: wfProfile.IsHealBlocked,
+            PositiveHealingMultiplier: wfProfile.PositiveHealingMultiplier,
+            NegativeHealingMultiplier: wfProfile.NegativeHealingMultiplier,
+            RepairHealingMultiplier: wfProfile.RepairHealingMultiplier)
+        {
+            ExplicitUndeadForm = wfProfile.IsUndeadForm,
+            PositiveHealingAmp = wfProfile.PositiveHealingAmp,
+            NegativeHealingAmp = wfProfile.NegativeHealingAmp,
+            RepairHealingAmp = wfProfile.RepairHealingAmp
+        };
+        string wfTip = LifeStatusEvaluator.FormatHealingProfileTooltipLines(wfSnap, healBlockedByRouting: false);
+        Assert(!wfProfile.IsUndeadForm && wfSnap.IsConstructRepairable
+               && MathF.Abs(wfProfile.PositiveHealingMultiplier!.Value - 1.0f) < 0.001f
+               && MathF.Abs(wfProfile.NegativeHealingMultiplier!.Value) < 0.001f
+               && MathF.Abs(wfProfile.RepairHealingMultiplier!.Value - 1.80f) < 0.001f
+               && wfTip.Contains("Construct: Repair healing supported", StringComparison.Ordinal)
+               && wfTip.Contains("Pos 1x (+100 amp), Neg 0x, Repair 1.8x (+80 amp)", StringComparison.Ordinal),
+            "Warforged Construct computes Pos 1x (+100 amp), Neg 0x, Repair 1.8x (+80 amp) and formats Construct tooltip");
+
+        // 7. Remote un-replicated party member (all null) & partially-replicated (vuln without amp): graceful degradation without lying!
+        var remoteEmptyProfile = LifeStatusEvaluator.EvaluateHealingProfile(null, null, null, null, null, null, null, null);
+        var remoteEmptySnap = new WatchedMemberSnapshot(6, "RemoteAlly", 150, 300, 5, true, false);
+        string remoteEmptyTip = LifeStatusEvaluator.FormatHealingProfileTooltipLines(remoteEmptySnap, healBlockedByRouting: false);
+        Assert(!remoteEmptyProfile.IsUndeadForm && !remoteEmptyProfile.IsHealBlocked
+               && remoteEmptyProfile.PositiveHealingMultiplier is null
+               && remoteEmptyProfile.NegativeHealingMultiplier is null
+               && remoteEmptyProfile.RepairHealingMultiplier is null
+               && !remoteEmptyTip.Contains("Healing:", StringComparison.Ordinal),
+            "Un-replicated remote ally omits Healing tooltip line instead of fabricating static weenie defaults");
+
+        var remotePartialProfile = LifeStatusEvaluator.EvaluateHealingProfile(0.5f, 1.0f, 1.0f, null, null, null, null, null);
+        var remotePartialSnap = new WatchedMemberSnapshot(
+            7, "RemoteWF", 150, 300, 6, true, false,
+            PositiveHealingMultiplier: remotePartialProfile.PositiveHealingMultiplier,
+            NegativeHealingMultiplier: remotePartialProfile.NegativeHealingMultiplier,
+            RepairHealingMultiplier: remotePartialProfile.RepairHealingMultiplier)
+        {
+            ExplicitUndeadForm = remotePartialProfile.IsUndeadForm
+        };
+        string remotePartialTip = LifeStatusEvaluator.FormatHealingProfileTooltipLines(remotePartialSnap, healBlockedByRouting: false);
+        Assert(remotePartialTip.Contains("Healing: Pos 0.5x, Neg 0x, Repair 1x", StringComparison.Ordinal)
+               && !remotePartialTip.Contains("amp", StringComparison.Ordinal),
+            "Remote ally without replicated HealingAmplification_* omits (+0 amp) suffix cleanly");
+
+        // 8. Unmodified base Player weenie (0x79000054) defaults in InstanceProperties:
+        //    Living fleshy with Humanoid Traits (repVuln=0) and unmodified posVuln/negVuln (absent from InstanceProperties):
+        var unmodifiedAmpProfile = LifeStatusEvaluator.EvaluateHealingProfile(
+            posVulnRaw: null, negVulnRaw: null, repVulnRaw: 0.0f,
+            posAmpRaw: 155, negAmpRaw: 15, repAmpRaw: 15,
+            creatureGenusRaw: null, negativeNoReductionRaw: null, isSelf: true);
+        var unmodifiedAmpSnap = new WatchedMemberSnapshot(
+            8, "LiveFleshyAmp", 200, 300, 0, true, false,
+            IsHealBlocked: unmodifiedAmpProfile.IsHealBlocked,
+            PositiveHealingMultiplier: unmodifiedAmpProfile.PositiveHealingMultiplier,
+            NegativeHealingMultiplier: unmodifiedAmpProfile.NegativeHealingMultiplier,
+            RepairHealingMultiplier: unmodifiedAmpProfile.RepairHealingMultiplier)
+        {
+            ExplicitUndeadForm = unmodifiedAmpProfile.IsUndeadForm,
+            PositiveHealingAmp = unmodifiedAmpProfile.PositiveHealingAmp,
+            NegativeHealingAmp = unmodifiedAmpProfile.NegativeHealingAmp,
+            RepairHealingAmp = unmodifiedAmpProfile.RepairHealingAmp
+        };
+        string unmodifiedAmpTip = LifeStatusEvaluator.FormatHealingProfileTooltipLines(unmodifiedAmpSnap, healBlockedByRouting: false);
+        Assert(unmodifiedAmpTip.Contains("Healing: Pos 2.55x (+155 amp), Neg 0x, Repair 0x", StringComparison.Ordinal)
+               && !unmodifiedAmpTip.Contains("(+15 amp)", StringComparison.Ordinal),
+            "Unmodified posVuln/negVuln fleshy with +155 Pos amp still emits full Pos 2.55x (+155 amp), Neg 0x, Repair 0x");
+
+        var zeroAmpFleshyProfile = LifeStatusEvaluator.EvaluateHealingProfile(
+            posVulnRaw: null, negVulnRaw: null, repVulnRaw: 0.0f,
+            posAmpRaw: null, negAmpRaw: null, repAmpRaw: null,
+            creatureGenusRaw: null, negativeNoReductionRaw: null, isSelf: false);
+        var zeroAmpFleshySnap = new WatchedMemberSnapshot(
+            9, "ZeroAmpFleshy", 200, 300, 1, true, false,
+            PositiveHealingMultiplier: zeroAmpFleshyProfile.PositiveHealingMultiplier,
+            NegativeHealingMultiplier: zeroAmpFleshyProfile.NegativeHealingMultiplier,
+            RepairHealingMultiplier: zeroAmpFleshyProfile.RepairHealingMultiplier)
+        {
+            ExplicitUndeadForm = zeroAmpFleshyProfile.IsUndeadForm
+        };
+        string zeroAmpFleshyTip = LifeStatusEvaluator.FormatHealingProfileTooltipLines(zeroAmpFleshySnap, healBlockedByRouting: false);
+        Assert(zeroAmpFleshyTip.Contains("Healing: Pos 1x, Neg 0x, Repair 0x", StringComparison.Ordinal),
+            "0-amp fleshy with only repVuln=0 in InstanceProperties preserves Pos 1x and Neg 0x instead of printing only Repair 0x");
+
+        var selfBareProfile = LifeStatusEvaluator.EvaluateHealingProfile(
+            null, null, null, null, null, null, null, null, isSelf: true);
+        Assert(selfBareProfile.PositiveHealingMultiplier is float spm && MathF.Abs(spm - 1.0f) < 0.001f
+               && selfBareProfile.NegativeHealingMultiplier is float snm && MathF.Abs(snm) < 0.001f
+               && selfBareProfile.RepairHealingMultiplier is null,
+            "Self with bare InstanceProperties defaults to Pos 1x / Neg 0x without fabricating Repair 1x");
+
+        // 9. Warforged + Improved Fortification (Pos=0x, Rep=1x) & Artificer Converter fleshy (posVuln=null, repVuln=1x):
+        var wfImpFort = LifeStatusEvaluator.EvaluateHealingProfile(
+            0.0f, null, 1.0f, 50, null, 60, 0x800000000UL, 0);
+        var wfImpFortSnap = new WatchedMemberSnapshot(
+            10, "ImpFortWF", 150, 300, 2, true, false,
+            IsHealBlocked: wfImpFort.IsHealBlocked,
+            PositiveHealingMultiplier: wfImpFort.PositiveHealingMultiplier,
+            NegativeHealingMultiplier: wfImpFort.NegativeHealingMultiplier,
+            RepairHealingMultiplier: wfImpFort.RepairHealingMultiplier)
+        {
+            ExplicitUndeadForm = wfImpFort.IsUndeadForm
+        };
+        Assert(wfImpFort.IsHealBlocked && !wfImpFort.IsUndeadForm && wfImpFortSnap.IsConstructRepairable
+               && !HealerAbilityClassifier.CanMemberReceiveChannel(wfImpFortSnap, HealChannel.Positive)
+               && HealerAbilityClassifier.CanMemberReceiveChannel(wfImpFortSnap, HealChannel.Repair),
+            "Warforged with Improved Fortification blocks Positive without flagging Undead and remains Repair-healable");
+
+        var converterFleshy = LifeStatusEvaluator.EvaluateHealingProfile(
+            null, null, 1.0f, null, null, null, null, null);
+        var converterSnap = new WatchedMemberSnapshot(
+            11, "ConverterFleshy", 150, 300, 3, true, false,
+            PositiveHealingMultiplier: converterFleshy.PositiveHealingMultiplier,
+            NegativeHealingMultiplier: converterFleshy.NegativeHealingMultiplier,
+            RepairHealingMultiplier: converterFleshy.RepairHealingMultiplier)
+        {
+            ExplicitUndeadForm = converterFleshy.IsUndeadForm
+        };
+        string converterTip = LifeStatusEvaluator.FormatHealingProfileTooltipLines(converterSnap, healBlockedByRouting: false);
+        Assert(converterSnap.IsConstructRepairable
+               && HealerAbilityClassifier.CanMemberReceiveChannel(converterSnap, HealChannel.Positive)
+               && HealerAbilityClassifier.CanMemberReceiveChannel(converterSnap, HealChannel.Repair)
+               && converterTip.Contains("Healing: Pos 1x, Neg 0x, Repair 1x", StringComparison.Ordinal),
+            "Artificer Converter fleshy supports both Positive and Repair and preserves Pos 1x / Neg 0x in tooltip");
     }
 }

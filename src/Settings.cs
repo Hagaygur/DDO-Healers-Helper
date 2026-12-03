@@ -20,6 +20,14 @@ internal sealed class Settings
     public const double MaxCastRangeLimitMeters = 150.0;
     public const int MaxQuickCastPriorityEntries = 16;
     public const int CurrentRaidHudDefaultSchemaVersion = 1;
+    public const double DefaultRaidHudScale = 1.0;
+    public const double MinRaidHudScale = 0.60;
+    public const double MaxRaidHudScale = 2.00;
+    public const int DefaultRaidHudOpacity = 224;
+    public const int MinRaidHudOpacity = 38;
+    public const int MaxRaidHudOpacity = 255;
+    public const int MinRaidHudOpacityPercent = 15;
+    public const int MaxRaidHudOpacityPercent = 100;
 
     public static readonly HotkeyBinding DefaultTogglePluginHotkey = new(0x4B, true, true, false);
     public static readonly HotkeyBinding DefaultFocusTargetHotkey = new(0x48, true, true, false);
@@ -66,6 +74,8 @@ internal sealed class Settings
     public int RaidHudDefaultSchemaVersion { get; set; } = 0;
     public double RaidHudX { get; set; } = 0.02;
     public double RaidHudY { get; set; } = 0.25;
+    public double RaidHudScale { get; set; } = DefaultRaidHudScale;
+    public int RaidHudOpacity { get; set; } = DefaultRaidHudOpacity;
     public int QuickHealHotbar { get; set; } = 0;
     public int QuickHealSlot { get; set; } = 1;
     public int QuickRaiseHotbar { get; set; } = 0;
@@ -151,6 +161,8 @@ internal sealed class Settings
             RaidHudDefaultSchemaVersion = RaidHudDefaultSchemaVersion,
             RaidHudX = RaidHudX,
             RaidHudY = RaidHudY,
+            RaidHudScale = RaidHudScale,
+            RaidHudOpacity = RaidHudOpacity,
             QuickHealHotbar = QuickHealHotbar,
             QuickHealSlot = QuickHealSlot,
             QuickRaiseHotbar = QuickRaiseHotbar,
@@ -251,6 +263,10 @@ internal sealed class Settings
         RaidHudDefaultSchemaVersion = Math.Max(0, RaidHudDefaultSchemaVersion);
         RaidHudX = double.IsFinite(RaidHudX) ? Math.Clamp(RaidHudX, 0.0, 1.0) : 0.02;
         RaidHudY = double.IsFinite(RaidHudY) ? Math.Clamp(RaidHudY, 0.0, 1.0) : 0.25;
+        RaidHudScale = double.IsFinite(RaidHudScale)
+            ? Math.Clamp(Math.Round(RaidHudScale, 2), MinRaidHudScale, MaxRaidHudScale)
+            : DefaultRaidHudScale;
+        RaidHudOpacity = Math.Clamp(RaidHudOpacity, MinRaidHudOpacity, MaxRaidHudOpacity);
         QuickHealHotbar = Math.Clamp(QuickHealHotbar, 0, 20);
         QuickHealSlot = Math.Clamp(QuickHealSlot, 1, 10);
         QuickRaiseHotbar = Math.Clamp(QuickRaiseHotbar, 0, 20);
@@ -726,6 +742,47 @@ internal static class SettingsInput
 
     public static bool TryStatusFontSize(string text, out int value) =>
         TryIntRange(text, 9, 48, out value);
+
+    public static bool TryRaidHudScale(string text, out double value)
+    {
+        if (!TryDoubleRange(text, Settings.MinRaidHudScale, Settings.MaxRaidHudScale, out double parsed))
+        {
+            value = Settings.DefaultRaidHudScale;
+            return false;
+        }
+        value = Math.Clamp(Math.Round(parsed, 2), Settings.MinRaidHudScale, Settings.MaxRaidHudScale);
+        return true;
+    }
+
+    public static bool TryRaidHudOpacityPercent(string text, out int opacityByte)
+    {
+        string trimmed = (text ?? "").Trim().TrimEnd('%').Trim();
+        if (!TryIntRange(trimmed, Settings.MinRaidHudOpacityPercent, Settings.MaxRaidHudOpacityPercent, out int pct))
+        {
+            opacityByte = Settings.DefaultRaidHudOpacity;
+            return false;
+        }
+        opacityByte = RaidHudOpacityFromPercent(pct);
+        return true;
+    }
+
+    public static int RaidHudOpacityToPercent(int opacityByte)
+    {
+        int clamped = Math.Clamp(opacityByte, Settings.MinRaidHudOpacity, Settings.MaxRaidHudOpacity);
+        return Math.Clamp(
+            (int)Math.Round(clamped * 100.0 / Settings.MaxRaidHudOpacity),
+            Settings.MinRaidHudOpacityPercent,
+            Settings.MaxRaidHudOpacityPercent);
+    }
+
+    public static int RaidHudOpacityFromPercent(int percent)
+    {
+        int clampedPct = Math.Clamp(percent, Settings.MinRaidHudOpacityPercent, Settings.MaxRaidHudOpacityPercent);
+        return Math.Clamp(
+            (int)Math.Round(clampedPct * (Settings.MaxRaidHudOpacity / 100.0)),
+            Settings.MinRaidHudOpacity,
+            Settings.MaxRaidHudOpacity);
+    }
 
     public static bool TryParseFallbackDeathHp(string? text, out int value)
     {
